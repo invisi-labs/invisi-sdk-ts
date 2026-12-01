@@ -1,7 +1,18 @@
-import { apiUrl, assertNoSecret, bearer, idempotencyKey } from "../core/values";
+import {
+    apiUrl,
+    assertNoSecret,
+    assertReturnUrlNoSecret,
+    bearer,
+    idempotencyKey,
+} from "../core/values";
 import { invalid } from "../core/errors";
 import { sendIpp, type HttpOptions } from "./transport";
-import { parseCheckout, parseCheckoutInput, parsePaymentSession } from "../core/validation";
+import {
+    parseCheckout,
+    parseCheckoutEntry,
+    parseCheckoutInput,
+    parsePaymentSession,
+} from "../core/validation";
 import type { Checkout, CheckoutInput, PaymentSession } from "../core/types";
 
 export interface MerchantClientOptions extends HttpOptions {
@@ -29,6 +40,7 @@ export class IppMerchantClient {
         signal?: AbortSignal
     ): Promise<Checkout> {
         const input = parseCheckoutInput(value);
+        assertReturnUrlNoSecret(input.returnUrl, this.#token);
         const result = await sendIpp(
             this.#http,
             this.#url,
@@ -61,6 +73,10 @@ export function paymentRequiredResponse(
 ): Response {
     const checkout = parseCheckout(entry);
     const s = parsePaymentSession(value, new URL(checkout.sessionUrl).origin);
+    if (s.returnUrl !== undefined) {
+        const { token } = parseCheckoutEntry(checkout.checkoutUrl);
+        assertReturnUrlNoSecret(s.returnUrl, token);
+    }
     if (s.expiresAt !== checkout.expiresAt || s.status === "succeeded" || s.status === "failed")
         return invalid();
     return new Response(JSON.stringify(s), {

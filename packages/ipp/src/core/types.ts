@@ -32,6 +32,7 @@ export interface PaymentSession {
     status: SessionStatus;
     merchant: { name: string };
     description?: string;
+    returnUrl?: string;
     options: Option[];
     activeRequestId: string | null;
     createdAt: string;
@@ -53,6 +54,7 @@ export interface CheckoutInput {
     ippVersion: 1;
     mode: Mode;
     description?: string;
+    returnUrl?: string;
     options: Option[];
     expiresAt: string;
 }

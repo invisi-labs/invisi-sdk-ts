@@ -7,6 +7,7 @@ import {
     number,
     timestamp,
     apiUrl,
+    returnUrl,
     link,
     header,
     mode,
@@ -60,7 +61,7 @@ export function parsePaymentSession(value: unknown, origin?: string): PaymentSes
             "evidenceStatus",
             "exceptionSummary",
         ],
-        ["description"]
+        ["description", "returnUrl"]
     );
     header(s, "payment_session");
     mode(s.mode);
@@ -68,6 +69,7 @@ export function parsePaymentSession(value: unknown, origin?: string): PaymentSes
     status(s, true);
     text(object(s.merchant, ["name"]).name);
     if (s.description !== null && s.description !== undefined) text(s.description);
+    if (s.returnUrl !== undefined) returnUrl(s.returnUrl);
     options(s.options, s.mode);
     if (timestamp(s.expiresAt) <= timestamp(s.createdAt)) return invalid();
     const links = object(s.links, ["confirm", "request"]);
@@ -175,11 +177,16 @@ export function parseCheckout(value: unknown): Checkout {
 }
 
 export function parseCheckoutInput(value: unknown, now?: number): CheckoutInput {
-    const c = object(value, ["ippVersion", "mode", "options", "expiresAt"], ["description"]);
+    const c = object(
+        value,
+        ["ippVersion", "mode", "options", "expiresAt"],
+        ["description", "returnUrl"]
+    );
     if (c.ippVersion !== 1) return invalid();
     mode(c.mode);
     options(c.options, c.mode);
     if (c.description !== undefined) text(c.description);
+    if (c.returnUrl !== undefined) returnUrl(c.returnUrl);
     const expires = timestamp(c.expiresAt);
     if (now !== undefined && expires <= now) return invalid();
     return structuredClone(c) as unknown as CheckoutInput;

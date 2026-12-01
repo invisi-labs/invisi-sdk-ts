@@ -1,4 +1,11 @@
-import { apiUrl, assertNoSecret, bearer, idempotencyKey, object } from "../core/values";
+import {
+    apiUrl,
+    assertNoSecret,
+    assertReturnUrlNoSecret,
+    bearer,
+    idempotencyKey,
+    object,
+} from "../core/values";
 import { methodValidation } from "../core/methods";
 import { readIppResponse } from "../core/json";
 import { IppError, invalid } from "../core/errors";
@@ -114,6 +121,7 @@ export class IppClient {
                 "expiresAt",
                 "merchant",
                 "description",
+                "returnUrl",
                 "options",
             ] as const)
                 if (stable(old[key]) !== stable(s[key])) return invalid();
@@ -145,6 +153,10 @@ export class IppClient {
     #assertSessionLinks(session: PaymentSession, request = this.#request): void {
         this.#assertUrl(session.links.confirm.href, request);
         if (session.links.request) this.#assertUrl(session.links.request.href, request);
+        assertReturnUrlNoSecret(session.returnUrl, this.#token);
+        if (request)
+            for (const secret of methodValidation(request.method).privateValues(request))
+                assertReturnUrlNoSecret(session.returnUrl, secret);
     }
     #accept(value: unknown): Request {
         const r = parsePaymentRequest(value, this.#origin);

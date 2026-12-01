@@ -4,12 +4,14 @@ import { checkout, origin, session, sessionUrl, token } from "../testing/fixture
 it("creates a checkout at the configured merchant URL with explicit idempotency", async () => {
     let called = false;
     const expiresAt = "2035-01-01T00:00:00Z";
+    const returnUrl = "merchant-app://orders/1";
     const fetcher: typeof fetch = async (url, init) => {
         called = true;
         expect(String(url)).toBe(`${origin}/business/create`);
         expect(new Headers(init?.headers).get("authorization")).toBe("Bearer merchant_token");
         expect(new Headers(init?.headers).get("idempotency-key")).toBe("order-one");
         expect(init?.redirect).toBe("error");
+        expect(JSON.parse(init?.body as string).returnUrl).toBe(returnUrl);
         return new Response(JSON.stringify({ ...checkout(), expiresAt }), {
             status: 201,
             headers: { "content-type": "application/json" },
@@ -23,7 +25,13 @@ it("creates a checkout at the configured merchant URL with explicit idempotency"
     expect(
         (
             await client.createCheckout(
-                { ippVersion: 1, mode: "payment", options: session().options, expiresAt },
+                {
+                    ippVersion: 1,
+                    mode: "payment",
+                    options: session().options,
+                    expiresAt,
+                    returnUrl,
+                },
                 "order-one"
             )
         ).expiresAt
@@ -56,6 +64,18 @@ it("rejects malformed create inputs before any merchant request", async () => {
     await expect(
         client.createCheckout(
             { ippVersion: 1, mode: "payment", options: [], expiresAt: "2035-01-01T00:00:00Z" },
+            "key"
+        )
+    ).rejects.toThrow();
+    await expect(
+        client.createCheckout(
+            {
+                ippVersion: 1,
+                mode: "payment",
+                options: session().options,
+                expiresAt: "2035-01-01T00:00:00Z",
+                returnUrl: `merchant-app://orders/%45${token.slice(1)}`,
+            },
             "key"
         )
     ).rejects.toThrow();

@@ -95,6 +95,33 @@ export function apiUrl(value: unknown, origin?: string): string {
     return s;
 }
 
+export function returnUrl(value: unknown): void {
+    const address = text(value);
+    if (
+        !/^[a-z][a-z0-9+.-]*:.+$/i.test(address) ||
+        /[\p{White_Space}\uFEFF\\]|%(?![0-9a-f]{2})/iu.test(address) ||
+        new TextEncoder().encode(address).length > 2048
+    )
+        return invalid();
+
+    let url: URL;
+    try {
+        url = new URL(address);
+    } catch {
+        return invalid();
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return;
+    const authority = /^https?:\/\/([^/?#]+)/i.exec(address)?.[1];
+    if (!authority || !url.hostname) return invalid();
+    const rawHostname = authority.slice(authority.lastIndexOf("@") + 1).replace(/:\d*$/, "");
+    const endsInNumber = /(^|\.)([0-9]+|0x[0-9a-f]*)\.?$/i.test(rawHostname);
+    if (
+        rawHostname.includes("%") ||
+        (endsInNumber && url.hostname !== rawHostname.replace(/\.$/, ""))
+    )
+        return invalid();
+}
+
 export function link(value: unknown, method: "GET" | "POST", origin?: string): void {
     const l = object(value, ["href", "method"]);
     if (l.method !== method) return invalid();
@@ -132,6 +159,14 @@ export function assertNoSecret(url: string, secret: string): void {
     const parsed = new URL(apiUrl(url));
     const route = `${parsed.pathname}${parsed.search}`;
     if (route.includes(secret) || decodeURIComponent(route).includes(secret)) return invalid();
+}
+
+export function assertReturnUrlNoSecret(url: string | undefined, secret: string): void {
+    if (url === undefined) return;
+    const decoded = url.replace(/%([0-9a-f]{2})/gi, (_, byte: string) =>
+        String.fromCharCode(Number.parseInt(byte, 16))
+    );
+    if (url.includes(secret) || decoded.includes(secret)) return invalid();
 }
 
 export function bearer(value: unknown): string {

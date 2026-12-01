@@ -45,6 +45,53 @@ it("does not mutate caller messages and rejects extra business fields", () => {
     expect(input.merchant.name).toBe("Example Store");
     expect(() => ipp.parsePaymentRequest({ ...request(), requestHash: "extra" }, origin)).toThrow();
 });
+describe("merchant return URLs", () => {
+    const { mode, options, expiresAt } = session();
+    const input = { ippVersion: 1, mode, options, expiresAt };
+    const maxLengthUrl = `http://merchant.example/${"é".repeat(1012)}`;
+
+    it.each([
+        "merchant-app://orders/1",
+        "HTTP://Merchant.Example:80/orders/%FF#details",
+        "http://127.0.0.1/orders/1",
+        "http://127.0.0.1.:8080/orders/1",
+        "http://[::1]:65535/orders/1",
+        "http://merchant.example:0/orders/1",
+        maxLengthUrl,
+    ])("preserves valid return URL case %#", (returnUrl) => {
+        expect(ipp.parseCheckoutInput({ ...input, returnUrl }).returnUrl).toBe(returnUrl);
+        expect(ipp.parsePaymentSession({ ...session(), returnUrl }, origin).returnUrl).toBe(
+            returnUrl
+        );
+    });
+    it.each([
+        null,
+        "",
+        "/orders/1",
+        "//merchant.example/orders/1",
+        "merchant-app:",
+        "http:merchant.example/orders/1",
+        "http:///orders/1",
+        "http://[invalid]/orders/1",
+        "http://[fe80::1%25en0]/orders/1",
+        "http://%65xample.com/orders/1",
+        "http://127.0.0.999/orders/1",
+        "http://127.1/orders/1",
+        "http://0177.0.0.1/orders/1",
+        "http://0x7f000001/orders/1",
+        "http://merchant.example:65536/orders/1",
+        "http://merchant.example/orders/1 2",
+        "http://merchant.example/orders/1\u00a02",
+        "http://merchant.example/orders/1\u00852",
+        "http://merchant.example/orders/1\ufeff2",
+        "http://merchant.example/orders\\1",
+        "http://merchant.example/orders/%2",
+        `${maxLengthUrl}a`,
+    ])("rejects invalid return URL case %#", (returnUrl) => {
+        expect(() => ipp.parseCheckoutInput({ ...input, returnUrl })).toThrow();
+        expect(() => ipp.parsePaymentSession({ ...session(), returnUrl }, origin)).toThrow();
+    });
+});
 describe("strict wire parsing", () => {
     it.each(['{"x":1,"x":2}', '{"x":1,"\\u0078":2}', '{"outer":{"x":1,"x":2}}', '{"x":"\\ud800"}'])(
         "rejects ambiguous JSON %s",
