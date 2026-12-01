@@ -1,5 +1,9 @@
 # @invisi-labs/sdk
 
+## 1.3.7
+
+- Align the fixed SDK package group with IPP checkout return URL support and concurrent broadcaster isolation regression coverage. Payment preparation, submission, fee-lock models and transaction recovery interfaces are unchanged.
+
 ## 1.3.6
 
 - Align the fixed package group with session recovery fences and corrected official payment examples. Examples preserve operation IDs before fallible stages, validate original transaction hashes, reserve private relay fees, and recover scheduled cancellation from encrypted journals without creating another payment.

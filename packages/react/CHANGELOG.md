@@ -1,5 +1,9 @@
 # @invisi-labs/react
 
+## 1.3.7
+
+- Align exact SDK and session dependencies with the fixed 1.3.7 package group. React integration interfaces are unchanged.
+
 ## 1.3.6
 
 - Align exact SDK and session dependencies with the 1.3.6 recovery-fix release group. React integration APIs are unchanged.

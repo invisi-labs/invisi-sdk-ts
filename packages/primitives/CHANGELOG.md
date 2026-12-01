@@ -1,5 +1,9 @@
 # @invisi-labs/primitives
 
+## 1.3.7
+
+- Release with the fixed SDK 1.3.7 package group. Receiving-signature v1 addresses, cryptographic formats and wallet identities are unchanged.
+
 ## 1.3.6
 
 - Release with the fixed SDK 1.3.6 package group. Receiving-signature v1 address derivation, wallet identities and cryptographic formats are unchanged.

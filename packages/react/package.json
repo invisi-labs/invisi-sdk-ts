@@ -1,6 +1,6 @@
 {
   "name": "@invisi-labs/react",
-  "version": "1.3.6",
+  "version": "1.3.7",
   "description": "Invisi Protocol React hooks",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -14,8 +14,8 @@
     }
   },
   "dependencies": {
-    "@invisi-labs/sdk": "workspace:1.3.6",
-    "@invisi-labs/session": "workspace:1.3.6"
+    "@invisi-labs/sdk": "workspace:1.3.7",
+    "@invisi-labs/session": "workspace:1.3.7"
   },
   "peerDependencies": {
     "react": ">=18.0.0"

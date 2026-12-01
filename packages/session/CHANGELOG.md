@@ -1,5 +1,9 @@
 # @invisi-labs/session
 
+## 1.3.7
+
+- Align exact sibling dependencies with the fixed 1.3.7 SDK release group. Managed wallet storage, reservations, canonical reconciliation and failure recovery interfaces are unchanged.
+
 ## 1.3.6
 
 - Reject abandonment while the wallet requires canonical resynchronization, preserving the original operation and all input reservations. Update the official recovery examples to reconcile frozen payments without rescanning, signing or sending replacements.

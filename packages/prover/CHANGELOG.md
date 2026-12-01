@@ -1,5 +1,9 @@
 # @invisi-labs/prover
 
+## 1.3.7
+
+- Align exact primitives and protocol dependencies with the 1.3.7 package group. Native and WASM proving interfaces, Barretenberg version and authenticated resource pins are unchanged.
+
 ## 1.3.6
 
 - Align exact primitives and protocol dependencies with the 1.3.6 release group. Native/WASM proving interfaces, Barretenberg version and authenticated Core and Provenance resource pins are unchanged.

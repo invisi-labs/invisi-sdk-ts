@@ -1,5 +1,9 @@
 # @invisi-labs/payment-router
 
+## 1.3.7
+
+- Align exact SDK, protocol and primitives dependencies with the fixed 1.3.7 release group. Canonical Router, sponsored EIP-7702 and swap host interfaces are unchanged.
+
 ## 1.3.6
 
 - Align exact SDK, protocol and primitives dependencies with the 1.3.6 release group. Canonical Router, EIP-7702 and swap host interfaces are unchanged; unsigned host integrations retain responsibility for durable submission recovery.

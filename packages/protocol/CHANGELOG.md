@@ -1,5 +1,9 @@
 # @invisi-labs/protocol
 
+## 1.3.7
+
+- Align the exact primitives dependency with the 1.3.7 package group. Contract interfaces, protocol version, measured gas model and circuit statements are unchanged.
+
 ## 1.3.6
 
 - Align the exact primitives dependency with the 1.3.6 release group. Contract interfaces, protocol version, circuit statements and measured gas model pins are unchanged.

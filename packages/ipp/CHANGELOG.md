@@ -1,5 +1,9 @@
 # @invisi-labs/ipp
 
+## 1.3.7
+
+- Support optional merchant returnUrl values in checkout creation and payment sessions, preserving the original validated URL and enforcing immutability across authenticated session reads. Reject malformed or oversized return URLs and merchant/session bearer tokens or private payment values in literal or percent-encoded form; the host retains control of navigation.
+
 ## 1.3.6
 
 - Normalize null session descriptions to the same representation as omitted descriptions so authenticated session reads remain stable across retries. Align exact primitives and SDK dependencies with the 1.3.6 release group.

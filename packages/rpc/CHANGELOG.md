@@ -1,5 +1,9 @@
 # @invisi-labs/rpc
 
+## 1.3.7
+
+- Add regression coverage for concurrent broadcaster client isolation and independent retry behavior. Align exact primitives and protocol dependencies with the fixed 1.3.7 release group; public RPC and broadcaster interfaces are unchanged.
+
 ## 1.3.6
 
 - Align exact primitives and protocol dependencies with the 1.3.6 release group. Protocol RPC v1, broadcaster fee-lock bindings and Source wire formats are unchanged.

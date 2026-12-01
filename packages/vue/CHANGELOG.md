@@ -1,5 +1,9 @@
 # @invisi-labs/vue
 
+## 1.3.7
+
+- Align exact SDK and session dependencies with the fixed 1.3.7 package group. Vue integration interfaces are unchanged.
+
 ## 1.3.6
 
 - Align exact SDK and session dependencies with the 1.3.6 recovery-fix release group. Vue integration APIs are unchanged.
