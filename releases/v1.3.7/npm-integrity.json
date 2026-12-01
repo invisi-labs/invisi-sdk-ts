@@ -1,0 +1,67 @@
+{
+  "format": "invisi.npm.release-integrity.v1",
+  "version": "1.3.7",
+  "archives": "github-release",
+  "packages": [
+    {
+      "name": "@invisi-labs/ipp",
+      "version": "1.3.7",
+      "filename": "invisi-labs-ipp-1.3.7.tgz",
+      "integrity": "sha512-eayDActxAe9NlIATa++6X4sGigWGOB4IvTW+vgw5beGKxrGedBxGKyiq20u/IE5wkHPjDhxgGfHP1fdd/IpU5g=="
+    },
+    {
+      "name": "@invisi-labs/payment-router",
+      "version": "1.3.7",
+      "filename": "invisi-labs-payment-router-1.3.7.tgz",
+      "integrity": "sha512-HL/y5fkYL5b6Nox7E+0udNSiy+7W43r/O22VKvAF1EuTPrxZSg67bDEMs4ZiEf21c5wtq35qPpbswT4Fz19K/g=="
+    },
+    {
+      "name": "@invisi-labs/primitives",
+      "version": "1.3.7",
+      "filename": "invisi-labs-primitives-1.3.7.tgz",
+      "integrity": "sha512-iB5Z+iUkaDRXlWVTeo9Lf7/I8HqVtt8ngnprSL4imF+V+8x82wDFaTD0mjHXnQY2KlnV94FQlhj07NwRsZSESg=="
+    },
+    {
+      "name": "@invisi-labs/protocol",
+      "version": "1.3.7",
+      "filename": "invisi-labs-protocol-1.3.7.tgz",
+      "integrity": "sha512-7quBSxQAJ6rGUD/EqJcxUJYaNfOW4rN3A+ZgdN3VLkHxeAx2NZkQpB9FKqQFn2TpM6OqLK3ZxLIPrkv8GhM2gg=="
+    },
+    {
+      "name": "@invisi-labs/prover",
+      "version": "1.3.7",
+      "filename": "invisi-labs-prover-1.3.7.tgz",
+      "integrity": "sha512-PguRE3C3tciDBR4ySOOIFwRdXvEE6bY90f38QEWSWiJ7KAycBudNHQ3Mj1qDr3PAy3Lrap1lyzNRAnS4G98Oig=="
+    },
+    {
+      "name": "@invisi-labs/react",
+      "version": "1.3.7",
+      "filename": "invisi-labs-react-1.3.7.tgz",
+      "integrity": "sha512-D0TL2y99ae+AkQVugvY5gys5T/rJUHRAGxGPL7Cexlc++Fniv3wOvKSCFZvL3ZhnbaEMtXbLVAfr6VDDDpAxIQ=="
+    },
+    {
+      "name": "@invisi-labs/rpc",
+      "version": "1.3.7",
+      "filename": "invisi-labs-rpc-1.3.7.tgz",
+      "integrity": "sha512-LdO/D0peTN02rFKhGPHMz03nYhl8w+tQGevlZ2u5yOYBlimtPhdGjrzz+RoO+n0McwQaaEjUHvcPuBKXEoktwg=="
+    },
+    {
+      "name": "@invisi-labs/sdk",
+      "version": "1.3.7",
+      "filename": "invisi-labs-sdk-1.3.7.tgz",
+      "integrity": "sha512-v58DljSbhiB8LeFT4APLAJHerxO7/Zxfqj7HOhVsSrOQOYI7gRFP7rVaDXfbTTMtHwRocPgAa1R33ktBMK0VQg=="
+    },
+    {
+      "name": "@invisi-labs/session",
+      "version": "1.3.7",
+      "filename": "invisi-labs-session-1.3.7.tgz",
+      "integrity": "sha512-YU+DQX7p8qyDWJ1zJLYVuLwEc6Z5UgaytJWQso75kVY0e458+aaNcUzUSYaSgMk8C0wqTR3ma6Gb0sk7VDS5NQ=="
+    },
+    {
+      "name": "@invisi-labs/vue",
+      "version": "1.3.7",
+      "filename": "invisi-labs-vue-1.3.7.tgz",
+      "integrity": "sha512-98dpcvyqnt3T+zxuQs8xhJPX08K4cbwxu/xvP6LFE/TQRV+qM3VDq0OngNIppzTCfmf6jqZmu2CnDGU3VU9Q3Q=="
+    }
+  ]
+}
