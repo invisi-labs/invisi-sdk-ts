@@ -350,3 +350,25 @@ it("keeps the validated service finality snapshot and distinguishes primary lag"
         block: null,
     });
 });
+
+it("authenticates indexed head metadata and the full numeric header without finality probes", async () => {
+    const finality = Object.fromEntries(
+        ["latest", "safe", "finalized"].map((tag) => [
+            tag,
+            { status: "available", block: wireBlock },
+        ])
+    );
+    const f = setup(() => ({ ...status(), finality }));
+    const getBlockByTag = vi.fn(async () => block);
+    const rpc = f.client.withReader({ ...f.reader, getBlockByTag });
+    expect(await rpc.getIndexedHead(context)).toEqual(block);
+    expect(f.reader.getBlock.mock.calls).toEqual([[block.number]]);
+    expect(getBlockByTag).not.toHaveBeenCalled();
+    expect((await rpc.getStatus(context)).finality?.finalized.block).toEqual(block);
+    expect(getBlockByTag).toHaveBeenCalledTimes(3);
+
+    const changed = setup(() => ({ ...status(), indexedHead: { ...wireBlock, parentHash: h(3) } }));
+    await expect(changed.client.getIndexedHead(context)).rejects.toThrow(
+        "canonical block mismatch"
+    );
+});

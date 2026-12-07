@@ -12,6 +12,7 @@ import type {
 } from "@invisi-labs/protocol";
 import { invisiCoreAbi } from "@invisi-labs/protocol/contracts";
 import { ProtocolRpcClient } from "./ProtocolRpcClient";
+import { ProtocolRpcError } from "../transport/errors";
 const abi = /* @__PURE__ */ new Interface(invisiCoreAbi);
 function check(value: unknown, message: string): asserts value {
     if (!value) throw Error(message);
@@ -139,7 +140,7 @@ export class TrustedProvider implements ChainReader {
         );
         const historical =
             consecutive && numbers.every((number) => number <= BigInt(Number.MAX_SAFE_INTEGER));
-        if (!historical) return this.liveBlocks(numbers);
+        if (!historical) return this.getCanonicalBlocks(numbers);
         const blocks: CanonicalBlock[] = [];
         for (let offset = 0; offset < numbers.length; offset += 256) {
             const chunk = numbers.slice(offset, offset + 256);
@@ -149,7 +150,7 @@ export class TrustedProvider implements ChainReader {
             );
             // Restart all reads after an explicit unavailable-history response.
             // Mixing earlier historical chunks with a later live fork is unsafe.
-            if (result === undefined) return this.liveBlocks(numbers);
+            if (result === undefined) return this.getCanonicalBlocks(numbers);
             const range = result.range as Record<string, unknown> | null;
             check(
                 range &&
@@ -183,13 +184,36 @@ export class TrustedProvider implements ChainReader {
         }
         return blocks;
     }
-    private async liveBlocks(numbers: readonly bigint[]): Promise<CanonicalBlock[]> {
+    async getCanonicalBlocks(numbers: readonly bigint[]): Promise<CanonicalBlock[]> {
+        for (const number of numbers)
+            check(
+                typeof number === "bigint" && number >= 0n && number < 1n << 63n,
+                "invalid block number"
+            );
         const blocks: CanonicalBlock[] = [];
         for (let offset = 0; offset < numbers.length; offset += 256) {
             const chunk = numbers.slice(offset, offset + 256);
             const results = await this.#readBatch(
                 chunk.map((number) => ({ kind: "header", block: blockTag(number) }))
-            );
+            ).catch((error: unknown) => {
+                if (
+                    error instanceof ProtocolRpcError &&
+                    ((error.kind === "rpc" && [-32601, -32602, -32004].includes(error.code!)) ||
+                        (error.kind === "http" && [400, 405, 413, 501].includes(error.code!)))
+                )
+                    return undefined;
+                throw error;
+            });
+            if (!results) {
+                const live: CanonicalBlock[] = [];
+                for (let start = 0; start < numbers.length; start += 8)
+                    live.push(
+                        ...(await Promise.all(
+                            numbers.slice(start, start + 8).map((number) => this.getBlock(number))
+                        ))
+                    );
+                return live;
+            }
             for (let index = 0; index < results.length; index++) {
                 const r = results[index]!;
                 const block = header(r.header, r.headerHash);

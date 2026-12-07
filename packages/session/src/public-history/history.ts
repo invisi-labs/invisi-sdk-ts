@@ -3,6 +3,7 @@ import {
     registerPreparationHistoryCapture,
 } from "../sync/preparation-capture";
 import { highestGap } from "./coverage";
+import { readIndexedHead } from "../sync/indexed-head";
 import type { ChainReader, CanonicalBlock, ProtocolDataProvider } from "@invisi-labs/protocol";
 import type { Protocol } from "@invisi-labs/rpc";
 import {
@@ -183,16 +184,33 @@ export class PublicHistory {
     private async reconcile() {
         const { reader, store } = this.options,
             before = await this.snapshot();
-        const anchors = [
+        const recorded = [
             ...(before.through ? [before.through] : []),
             ...(before.coverage ?? []).map((range) => range.block),
             ...before.pages
                 .filter((p, i) => before.pages[i + 1]?.fromBlock !== p.block.number + 1n)
                 .map((p) => p.block),
         ];
+        const anchors = [
+            ...new Map(
+                recorded.map((anchor) => [`${anchor.number}:${anchor.hash}`, anchor])
+            ).values(),
+        ];
+        const batch = reader.getCanonicalBlocks;
+        const width = batch ? 20 : 8;
         let changed = false;
-        for (const anchor of anchors) {
-            if ((await reader.getBlock(anchor.number)).hash !== anchor.hash) {
+        for (let offset = 0; offset < anchors.length; offset += width) {
+            const group = anchors.slice(offset, offset + width);
+            const numbers = group.map((anchor) => anchor.number);
+            const blocks = batch
+                ? await batch.call(reader, numbers)
+                : await Promise.all(numbers.map((number) => reader.getBlock(number)));
+            if (
+                blocks.length !== numbers.length ||
+                numbers.some((number, i) => blocks[i]?.number !== number)
+            )
+                throw Error("invalid canonical history headers");
+            if (group.some((anchor, i) => blocks[i]!.hash !== anchor.hash)) {
                 changed = true;
                 break;
             }
@@ -221,11 +239,11 @@ export class PublicHistory {
         }
         return store.rewind(this.scope, ancestor, ancestorBlock);
     }
-    private async observeHead(status: import("@invisi-labs/protocol").ProtocolDataStatus) {
-        if (!status.indexedHead) return;
+    private async observeHead(indexedHead: CanonicalBlock | null) {
+        if (!indexedHead) return;
         const reader = this.options.reader,
-            indexed = await reader.getBlock(status.indexedHead.number);
-        if (indexed.hash !== status.indexedHead.hash)
+            indexed = await reader.getBlock(indexedHead.number);
+        if (indexed.hash !== indexedHead.hash)
             throw Error("Protocol RPC indexed head is not canonical");
         const height =
             typeof reader.getLatestBlockNumber === "function"
@@ -245,14 +263,17 @@ export class PublicHistory {
             this.#preparationCapture?.reader(this.options.reader) ?? this.options.reader
         );
         const before = await this.reconcile();
-        const status = await this.options.protocolRpc.getStatus(this.options.protocol.context);
-        await this.observeHead(status);
-        const target = settings.toBlock ?? status.indexedHead?.number;
+        const indexedHead = await readIndexedHead(
+            this.options.protocolRpc,
+            this.options.protocol.context
+        );
+        await this.observeHead(indexedHead);
+        const target = settings.toBlock ?? indexedHead?.number;
         if (
             target === undefined ||
-            !status.indexedHead ||
+            !indexedHead ||
             target < this.scope.deploymentBlock ||
-            target > status.indexedHead.number
+            target > indexedHead.number
         )
             throw Error("invalid public history range");
         const block = await this.options.reader.getBlock(target);
@@ -267,7 +288,7 @@ export class PublicHistory {
             await this.synchronizeRange(
                 { ...settings, fromBlock: start, toBlock: target },
                 undefined,
-                status
+                indexedHead
             );
         while (true) {
             const state = await this.snapshot();
@@ -280,7 +301,7 @@ export class PublicHistory {
             await this.synchronizeRange(
                 { ...settings, fromBlock: from, toBlock: gap.toBlock },
                 undefined,
-                status
+                indexedHead
             );
         }
         if ((await this.options.reader.getBlock(target)).hash !== block.hash)
@@ -290,7 +311,7 @@ export class PublicHistory {
     private async synchronizeRange(
         settings: Omit<PublicSyncOptions, "signal" | "onProgress">,
         capture?: (page: PublicHistoryPage, generation: number) => void,
-        observation?: import("@invisi-labs/protocol").ProtocolDataStatus
+        observation?: CanonicalBlock
     ) {
         const { protocol, protocolRpc, store } = this.options;
         const reader = this.#preparationCapture?.reader(this.options.reader) ?? this.options.reader;
@@ -300,10 +321,10 @@ export class PublicHistory {
         await protocol.validateDeployment(reader);
         const original = await this.snapshot();
         let snapshot = await this.reconcile();
-        const status = observation ?? (await protocolRpc.getStatus(protocol.context));
-        if (!observation) await this.observeHead(status);
-        if (!status.indexedHead) throw Error("Protocol RPC has not indexed history");
-        const target = settings.toBlock ?? status.indexedHead.number;
+        const indexedHead = observation ?? (await readIndexedHead(protocolRpc, protocol.context));
+        if (!observation) await this.observeHead(indexedHead);
+        if (!indexedHead) throw Error("Protocol RPC has not indexed history");
+        const target = settings.toBlock ?? indexedHead.number;
         let cursor =
             settings.fromBlock ??
             (snapshot.through ? snapshot.through.number + 1n : this.scope.deploymentBlock);
@@ -316,7 +337,7 @@ export class PublicHistory {
             typeof cursor !== "bigint" ||
             typeof target !== "bigint" ||
             cursor < this.scope.deploymentBlock ||
-            target > status.indexedHead.number
+            target > indexedHead.number
         )
             throw Error("invalid public history range");
         if (target < this.scope.deploymentBlock) throw Error("public target precedes deployment");

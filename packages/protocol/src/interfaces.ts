@@ -45,6 +45,8 @@ export interface ChainReader {
     getBlock(number: bigint): Promise<CanonicalBlock>;
     /** Optional bounded full-header acquisition; callers still verify ordering and canonical anchors. */
     getBlocks?(numbers: readonly bigint[]): Promise<readonly CanonicalBlock[]>;
+    /** Live numeric headers in input order, bypassing any historical index or cache. */
+    getCanonicalBlocks?(numbers: readonly bigint[]): Promise<readonly CanonicalBlock[]>;
     getBlockByTag?(tag: import("./finality").FinalityTag): Promise<CanonicalBlock | null>;
     getLatestBlockNumber(): Promise<bigint>;
     /** Select the latest signature nonce for this preparation. Execution still validates the nonce. */

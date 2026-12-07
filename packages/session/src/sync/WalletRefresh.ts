@@ -1,3 +1,4 @@
+import { readIndexedHead } from "./indexed-head";
 import { firstScanRange } from "../public-history/scan-order";
 import type { DeliveryDecryptor } from "@invisi-labs/primitives";
 import type { WalletSessionInfrastructure } from "../operations/operation-types";
@@ -30,11 +31,15 @@ export async function prepareWalletRefresh(
         if (!cached) throw Error("public history target unavailable offline");
         block = cached;
     } else {
-        const status =
+        const indexedHead =
             settings.toBlock === undefined
-                ? await options.protocolRpc!.getStatus(options.protocol.context)
+                ? await readIndexedHead(
+                      options.protocolRpc!,
+                      options.protocol.context,
+                      settings.signal
+                  )
                 : undefined;
-        const target = settings.toBlock ?? status?.indexedHead?.number;
+        const target = settings.toBlock ?? indexedHead?.number;
         if (target === undefined) throw Error("Protocol RPC has not indexed history");
         const size = settings.pageSize ?? 100;
         if (!Number.isInteger(size) || size < 1 || size > 256)

@@ -163,3 +163,71 @@ it.runIf(!!process.env.WALLET_PERF)(
         }
     }
 );
+
+async function cachedHistory() {
+    const { history } = fixture();
+    const { generation } = await history.snapshot();
+    for (let i = 0n; i < 40n; i++) {
+        const anchor = block(100n + 2n * i);
+        await history.options.store.append(
+            history.scope,
+            {
+                fromBlock: anchor.number,
+                block: anchor,
+                headers: [anchor],
+                receipts: [],
+                logs: [],
+                verifiedPositions: [],
+            },
+            generation
+        );
+    }
+    return { history, generation };
+}
+
+it("profiles cached canonical history with 40 disjoint anchors", async () => {
+    const { history, generation } = await cachedHistory();
+    const reader = history.options.reader;
+    const delay = () => new Promise<void>((resolve) => setTimeout(resolve, 2));
+    const single = vi.fn(async (number: bigint) => {
+        await delay();
+        return block(number);
+    });
+    const batch = vi.fn(async (numbers: readonly bigint[]) => {
+        await delay();
+        return numbers.map(block);
+    });
+    reader.getBlock = single;
+    Reflect.set(reader, "getCanonicalBlocks", batch);
+    const runs: number[] = [];
+    for (let i = 0; i < 7; i++) {
+        const start = performance.now();
+        expect((await history.validateCanonical()).generation).toBe(generation);
+        runs.push(performance.now() - start);
+    }
+    console.info("history-anchor profile", {
+        requests: (single.mock.calls.length + batch.mock.calls.length) / runs.length,
+        medianMs: runs.sort((a, b) => a - b)[3]!.toFixed(2),
+    });
+});
+
+it("refuses malformed canonical batches and rewinds after a cached anchor changes", async () => {
+    const { history, generation } = await cachedHistory();
+    const reader = history.options.reader;
+    reader.getCanonicalBlocks = async (numbers) => numbers.slice(1).map(block);
+    await expect(history.validateCanonical()).rejects.toThrow("invalid canonical history headers");
+    expect((await history.snapshot()).generation).toBe(generation);
+
+    const last = 178n;
+    const previous = reader.getBlock.bind(reader);
+    reader.getBlock = async (number) =>
+        number === last ? { ...block(last), hash: hex(999n) } : previous(number);
+    const batch = vi.fn((numbers: readonly bigint[]) =>
+        Promise.all(numbers.map((number) => reader.getBlock(number)))
+    );
+    reader.getCanonicalBlocks = batch;
+    const state = await history.validateCanonical();
+    expect(state.generation).toBe(generation + 1);
+    expect(state.pages.some((page) => page.block.number === last)).toBe(false);
+    expect(batch.mock.calls.every(([numbers]) => numbers.length <= 20)).toBe(true);
+});

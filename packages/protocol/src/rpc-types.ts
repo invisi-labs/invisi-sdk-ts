@@ -52,6 +52,10 @@ export interface ProtocolDataProvider {
         input: { treeId: bigint; leafIndex: number; commitment: Hex; root?: Hex },
         block: CanonicalBlock
     ): Promise<Membership>;
+    getIndexedHead?(
+        context: DeploymentContext,
+        options?: { signal?: AbortSignal }
+    ): Promise<CanonicalBlock | null>;
     getStatus(
         context: DeploymentContext,
         options?: { signal?: AbortSignal }

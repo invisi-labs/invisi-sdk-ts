@@ -1,3 +1,4 @@
+import { readIndexedHead } from "./indexed-head";
 import type {
     CanonicalBlock,
     ChainReader,
@@ -48,12 +49,10 @@ export async function refreshWallet(
     const pageSize = options.pageSize ?? MAX_UPDATE_BLOCKS;
     if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > MAX_UPDATE_BLOCKS)
         throw new Error(`refresh page size must be 1..${MAX_UPDATE_BLOCKS}`);
-    const status = await runtime.provider.getStatus(runtime.context, {
-        ...(signal ? { signal } : {}),
-    });
-    if (!status.indexedHead) throw new Error("Protocol RPC has not indexed any blocks");
-    const toBlock = options.toBlock ?? status.indexedHead.number;
-    if (typeof toBlock !== "bigint" || toBlock < fromBlock || toBlock > status.indexedHead.number)
+    const indexedHead = await readIndexedHead(runtime.provider, runtime.context, signal);
+    if (!indexedHead) throw new Error("Protocol RPC has not indexed any blocks");
+    const toBlock = options.toBlock ?? indexedHead.number;
+    if (typeof toBlock !== "bigint" || toBlock < fromBlock || toBlock > indexedHead.number)
         throw new Error("refresh range is outside indexed history");
     const target = await runtime.reader.getBlock(toBlock);
     if (target.number !== toBlock) throw new Error("Chain RPC returned the wrong refresh anchor");

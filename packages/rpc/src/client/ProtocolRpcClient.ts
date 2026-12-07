@@ -3,7 +3,7 @@ import {
     type TrustedNoteFinality,
     type TrustedNoteLookup,
 } from "../validation/note-confirmation";
-import { checkedFinality } from "../validation/finality";
+import { checkedFinality, parseFinality } from "../validation/finality";
 import { getAddress } from "ethers/address";
 import type { Address, Hex } from "@invisi-labs/primitives";
 import { poseidonHash, TREE_DEPTH } from "@invisi-labs/primitives";
@@ -347,10 +347,16 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
         return {
             ...(status.finality === undefined
                 ? {}
-                : { finality: await checkedFinality(status.finality, this.reader) }),
+                : { finality: await checkedFinality(parseFinality(status.finality), this.reader) }),
             indexedHead:
                 status.indexedHead === null ? null : await this.canonical(status.indexedHead),
         };
+    }
+
+    async getIndexedHead(context: DeploymentContext, options: { signal?: AbortSignal } = {}) {
+        const status = await this.readStatusMetadata(context, options);
+        if (status.finality !== undefined) parseFinality(status.finality);
+        return status.indexedHead === null ? null : this.canonical(status.indexedHead);
     }
 
     private async readStatusMetadata(
@@ -893,7 +899,7 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
         }
         if (!requests.length) return [];
         block = structuredClone(block);
-        await this.getStatus(context);
+        await this.getIndexedHead(context);
         const canonical = await this.reader.getBlock(block.number);
         const fence = (value: CanonicalBlock) => {
             if (

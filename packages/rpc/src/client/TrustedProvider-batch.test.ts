@@ -79,3 +79,30 @@ it.each([
 ])("rejects %s without accepting a partial header set", async (_label, alter) => {
     await expect(fixture(alter).reader.getBlocks([1n, 3n])).rejects.toThrow();
 });
+
+it("reads consecutive anchors live and falls back to fresh single reads on batch refusal", async () => {
+    const f = fixture();
+    const numbers = [7n, 8n];
+    expect((await f.reader.getCanonicalBlocks(numbers)).map((b) => b.number)).toEqual(numbers);
+    expect(f.fetcher).toHaveBeenCalledTimes(1);
+
+    const fetcher = vi.fn(async (_url, init) => {
+        const body = JSON.parse(init.body);
+        if (Array.isArray(body)) return new Response(null, { status: 405 });
+        return new Response(
+            JSON.stringify({
+                jsonrpc: "2.0",
+                id: body.id,
+                result: wire(BigInt(body.params[0].block)),
+            })
+        );
+    });
+    const client = new ProtocolRpcClient({
+        url: "https://rpc.example/v1",
+        deployment,
+        fetch: fetcher as typeof fetch,
+    });
+    const provider = new TrustedProvider(client, context);
+    expect((await provider.getCanonicalBlocks(numbers)).map((b) => b.number)).toEqual(numbers);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+});

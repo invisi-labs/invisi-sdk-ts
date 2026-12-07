@@ -8,10 +8,7 @@ import type { ProtocolRpcReader } from "../client/options";
 import { object, blockReference } from "./values";
 import { invalid } from "../transport/errors";
 /** Service heads describe its snapshot; primary native tags independently authorize their labels. */
-export async function checkedFinality(
-    value: unknown,
-    reader: ProtocolRpcReader
-): Promise<ChainFinality> {
+export function parseFinality(value: unknown): ChainFinality {
     const input = object(value);
     const parse = (value: unknown): FinalityHead => {
         const head = object(value);
@@ -46,6 +43,13 @@ export async function checkedFinality(
         )
             return invalid("Inconsistent RPC finality ordering");
     }
+    return claimed;
+}
+
+export async function checkedFinality(
+    claimed: ChainFinality,
+    reader: ProtocolRpcReader
+): Promise<ChainFinality> {
     const primary = await readChainFinality(reader);
     for (const tag of ["latest", "safe", "finalized"] as const) {
         const head = claimed[tag],

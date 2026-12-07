@@ -42,7 +42,15 @@ it("benchmarks sequential membership reads against shared batch evidence", async
         const measure = async (batch: boolean) => {
             const connection = setup((method, params) =>
                 method === "invisi_getStatus"
-                    ? status()
+                    ? {
+                          ...status(),
+                          finality: Object.fromEntries(
+                              ["latest", "safe", "finalized"].map((tag) => [
+                                  tag,
+                                  { status: "available", block: wireBlock },
+                              ])
+                          ),
+                      }
                     : method === "invisi_getRoots"
                       ? [f.anchor]
                       : f.proofs[Number(params[1])]
@@ -51,6 +59,7 @@ it("benchmarks sequential membership reads against shared batch evidence", async
             const fetch = connection.fetchMock;
             const getBlock = connection.reader.getBlock;
             const known = connection.reader.isKnownRoot;
+            let tagReads = 0;
             // Keep the actual client and its validation logic; delay only boundary calls.
             const client = new (
                 connection.client
@@ -66,6 +75,11 @@ it("benchmarks sequential membership reads against shared batch evidence", async
                     getBlock: async (number) => {
                         await sleep(2);
                         return getBlock(number);
+                    },
+                    getBlockByTag: async () => {
+                        tagReads++;
+                        await sleep(2);
+                        return block;
                     },
                     isKnownRoot: async () => {
                         await sleep(2);
@@ -91,7 +105,7 @@ it("benchmarks sequential membership reads against shared batch evidence", async
                 );
                 return {
                     indexedRequests: connection.requests.length,
-                    chainReads: getBlock.mock.calls.length + known.mock.calls.length,
+                    chainReads: getBlock.mock.calls.length + known.mock.calls.length + tagReads,
                     modeledElapsedMs: Date.now(),
                 };
             } finally {
