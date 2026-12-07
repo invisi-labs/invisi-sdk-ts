@@ -1,5 +1,9 @@
 # @invisi-labs/session
 
+## 1.3.8
+
+- Use lightweight indexed-head reads and deduplicate and batch live canonical history anchors during wallet and public-history synchronization. Retain canonical validation, reorganization rewind and compatibility fallbacks for custom providers and readers.
+
 ## 1.3.7
 
 - Align exact sibling dependencies with the fixed 1.3.7 SDK release group. Managed wallet storage, reservations, canonical reconciliation and failure recovery interfaces are unchanged.

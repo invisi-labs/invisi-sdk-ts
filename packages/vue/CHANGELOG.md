@@ -1,5 +1,9 @@
 # @invisi-labs/vue
 
+## 1.3.8
+
+- Align exact sibling dependencies with the fixed 1.3.8 SDK release group for synchronization request reduction; existing public behavior is unchanged.
+
 ## 1.3.7
 
 - Align exact SDK and session dependencies with the fixed 1.3.7 package group. Vue integration interfaces are unchanged.

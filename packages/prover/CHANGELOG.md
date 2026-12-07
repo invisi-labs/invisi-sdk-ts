@@ -1,5 +1,9 @@
 # @invisi-labs/prover
 
+## 1.3.8
+
+- Align exact sibling dependencies with the fixed 1.3.8 SDK release group for synchronization request reduction; existing public behavior is unchanged.
+
 ## 1.3.7
 
 - Align exact primitives and protocol dependencies with the 1.3.7 package group. Native and WASM proving interfaces, Barretenberg version and authenticated resource pins are unchanged.

@@ -1,5 +1,9 @@
 # @invisi-labs/ipp
 
+## 1.3.8
+
+- Align exact sibling dependencies with the fixed 1.3.8 SDK release group for synchronization request reduction; existing public behavior is unchanged.
+
 ## 1.3.7
 
 - Support optional merchant returnUrl values in checkout creation and payment sessions, preserving the original validated URL and enforcing immutability across authenticated session reads. Reject malformed or oversized return URLs and merchant/session bearer tokens or private payment values in literal or percent-encoded form; the host retains control of navigation.

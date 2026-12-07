@@ -1,5 +1,9 @@
 # @invisi-labs/rpc
 
+## 1.3.8
+
+- Read canonical indexed heads without unrelated primary finality-tag queries for synchronization and membership preparation. Batch live canonical anchor checks with bounded fallback for unsupported batching; retain full finality validation in getStatus and canonical anchor verification.
+
 ## 1.3.7
 
 - Add regression coverage for concurrent broadcaster client isolation and independent retry behavior. Align exact primitives and protocol dependencies with the fixed 1.3.7 release group; public RPC and broadcaster interfaces are unchanged.

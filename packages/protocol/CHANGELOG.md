@@ -1,5 +1,9 @@
 # @invisi-labs/protocol
 
+## 1.3.8
+
+- Add optional indexed-head and live canonical-header batch interfaces for synchronization, retaining compatibility with existing data providers and chain readers.
+
 ## 1.3.7
 
 - Align the exact primitives dependency with the 1.3.7 package group. Contract interfaces, protocol version, measured gas model and circuit statements are unchanged.

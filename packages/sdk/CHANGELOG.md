@@ -1,5 +1,9 @@
 # @invisi-labs/sdk
 
+## 1.3.8
+
+- Align exact sibling dependencies with the fixed 1.3.8 SDK release group for synchronization request reduction; existing public behavior is unchanged.
+
 ## 1.3.7
 
 - Align the fixed SDK package group with IPP checkout return URL support and concurrent broadcaster isolation regression coverage. Payment preparation, submission, fee-lock models and transaction recovery interfaces are unchanged.
