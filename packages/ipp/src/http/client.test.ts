@@ -10,6 +10,7 @@ import {
     sessionUrl,
     token,
 } from "../testing/fixtures";
+
 const json = (value: unknown, status = 200, headers: Record<string, string> = {}) =>
     new Response(JSON.stringify(value), {
         status,
@@ -190,4 +191,183 @@ it("rejects request or session transitions that rewrite terminal success", async
     await client.readSession();
     await expect(client.readSession()).rejects.toThrow();
     expect(parsePaymentSession(s, origin).status).toBe("succeeded");
+});
+
+function succeededSession(evidenceStatus: string) {
+    const open = session();
+    return {
+        ...open,
+        status: "succeeded",
+        activeRequestId: "req_test",
+        links: { ...open.links, request: { href: `${origin}/read`, method: "GET" } },
+        receipt: receipt(),
+        evidenceStatus,
+    };
+}
+
+it("requires a valid payment receipt for provisional evidence", () => {
+    const provisional = succeededSession("provisional");
+    expect(parsePaymentSession(provisional, origin).evidenceStatus).toBe("provisional");
+    expect(() => parsePaymentSession({ ...provisional, receipt: null }, origin)).toThrow();
+    expect(() => parsePaymentSession({ ...provisional, status: "processing" }, origin)).toThrow();
+    const credit = {
+        ...provisional,
+        mode: "credit",
+        options: session("credit").options,
+        receipt: {
+            ...receipt(),
+            creditId: hash,
+            creditStatus: "active",
+            owner: session().options[0]!.asset.address,
+            grantId: "1",
+            verificationBlock: {
+                number: "38000000",
+                hash,
+                timestamp: "2026-11-17T08:03:00Z",
+            },
+            expiresAt: "2027-11-17T08:00:00Z",
+        },
+    };
+    expect(parsePaymentSession({ ...credit, evidenceStatus: "confirmed" }, origin).mode).toBe(
+        "credit"
+    );
+    expect(() => parsePaymentSession(credit, origin)).toThrow();
+});
+
+it("keeps a single client across provisional success, withdrawal, replacement and finalization", async () => {
+    const first = succeededSession("provisional");
+    const withdrawn = { ...first, status: "requires_action", evidenceStatus: null, receipt: null };
+    const replacement = { ...first, receipt: { ...first.receipt, blockNumber: "38000001" } };
+    const confirmed = { ...replacement, evidenceStatus: "confirmed" };
+    const success = { ...request(), status: "succeeded" };
+    const location = { Location: `${origin}/read` };
+    const h = transport([
+        json(first),
+        json(success, 200, location),
+        json(withdrawn),
+        json(request(), 200, location),
+        json(replacement),
+        json(success),
+        json(confirmed),
+        json(request(), 200, location),
+    ]);
+    const client = new IppClient({ sessionUrl, token, fetch: h.fetcher });
+    expect(await client.readSession()).toEqual(first);
+    expect(await client.confirm("base_usdc", "same-key")).toEqual(success);
+    expect(await client.readSession()).toEqual(withdrawn);
+    expect(await client.confirm("base_usdc", "same-key")).toEqual(request());
+    expect(await client.readSession()).toEqual(replacement);
+    expect(await client.readRequest()).toEqual(success);
+    expect(await client.readSession()).toEqual(confirmed);
+    await expect(client.confirm("base_usdc", "same-key")).rejects.toBeInstanceOf(IppError);
+    expect(
+        h.calls
+            .filter((c) => c.init.method === "POST")
+            .map((c) => new Headers(c.init.headers).get("idempotency-key"))
+    ).toEqual(["same-key", "same-key", "same-key"]);
+});
+
+it.each([
+    { old: "provisional", next: "provisional", accepted: true },
+    { old: "provisional", next: "confirmed", accepted: true },
+    { old: "confirmed", next: "confirmed", accepted: false },
+])("checks a replaced receipt when reading $old then $next", async ({ old, next, accepted }) => {
+    const first = succeededSession(old);
+    const replacement = {
+        ...succeededSession(next),
+        receipt: { ...first.receipt, blockNumber: "38000001" },
+    };
+    const h = transport([json(first), json(replacement)]);
+    const client = new IppClient({ sessionUrl, token, fetch: h.fetcher });
+    expect(await client.readSession()).toEqual(first);
+    if (accepted) {
+        expect(await client.readSession()).toEqual(replacement);
+    } else {
+        await expect(client.readSession()).rejects.toBeInstanceOf(IppError);
+    }
+});
+
+it.each([
+    ["confirmed", "provisional"],
+    ["reconciling", "provisional"],
+    ["disputed", "provisional"],
+    ["provisional", "reconciling"],
+])("rejects a %s session becoming %s even with an unchanged receipt", async (old, next) => {
+    const h = transport([json(succeededSession(old)), json(succeededSession(next))]);
+    const client = new IppClient({ sessionUrl, token, fetch: h.fetcher });
+    await client.readSession();
+    await expect(client.readSession()).rejects.toBeInstanceOf(IppError);
+});
+
+it("allows a payment Request-only client to observe a withdrawal without reading finality", async () => {
+    const pending = {
+        ...succeededSession("provisional"),
+        status: "processing",
+        evidenceStatus: null,
+        receipt: null,
+    };
+    const succeeded = { ...request(), status: "succeeded" };
+    const h = transport([json(pending), json(succeeded), json(request())]);
+    const client = new IppClient({ sessionUrl, token, fetch: h.fetcher });
+    expect(await client.readRequest()).toEqual(succeeded);
+    expect(await client.readRequest()).toEqual(request());
+    expect(h.calls.map((c) => c.url)).toEqual([sessionUrl, `${origin}/read`, `${origin}/read`]);
+});
+
+it.each(["confirmed", "reconciling", "disputed"])(
+    "rejects a non-successful payment Request on the first read after a %s session",
+    async (evidence) => {
+        const h = transport([json(succeededSession(evidence)), json(request())]);
+        const client = new IppClient({ sessionUrl, token, fetch: h.fetcher });
+        await expect(client.readRequest()).rejects.toBeInstanceOf(IppError);
+    }
+);
+
+it.each([
+    [
+        {
+            ...session("credit"),
+            activeRequestId: "req_test",
+            links: succeededSession("confirmed").links,
+            status: "requires_action",
+        },
+        { ...request("credit"), status: "succeeded" },
+        request("credit"),
+    ],
+    [
+        {
+            ...session(),
+            activeRequestId: "req_test",
+            links: succeededSession("confirmed").links,
+            status: "requires_action",
+        },
+        { ...request(), status: "failed", failureReason: "expired" },
+        { ...request(), status: "failed", failureReason: "closed" },
+    ],
+])(
+    "keeps failed Requests and successful credit Requests terminal",
+    async (active, terminal, changed) => {
+        const h = transport([json(active), json(terminal), json(changed)]);
+        const client = new IppClient({ sessionUrl, token, fetch: h.fetcher });
+        expect(await client.readRequest()).toEqual(terminal);
+        await expect(client.readRequest()).rejects.toBeInstanceOf(IppError);
+    }
+);
+
+it("waits through provisional withdrawal until a confirmed session", async () => {
+    const provisional = succeededSession("provisional");
+    const withdrawn = { ...provisional, status: "processing", evidenceStatus: null, receipt: null };
+    const confirmed = succeededSession("confirmed");
+    const h = transport([json(provisional), json(withdrawn), json(confirmed)]);
+    const client = new IppClient({ sessionUrl, token, fetch: h.fetcher });
+    expect(await client.waitForResult({ intervalMs: 1, timeoutMs: 500 })).toEqual(confirmed);
+    expect(h.calls).toHaveLength(3);
+});
+
+it.each(["reconciling", "disputed"])("waits past %s evidence until confirmed", async (evidence) => {
+    const confirmed = succeededSession("confirmed");
+    const h = transport([json(succeededSession(evidence)), json(confirmed)]);
+    const client = new IppClient({ sessionUrl, token, fetch: h.fetcher });
+    expect(await client.waitForResult({ intervalMs: 1, timeoutMs: 500 })).toEqual(confirmed);
+    expect(h.calls).toHaveLength(2);
 });

@@ -84,7 +84,10 @@ export function parsePaymentSession(value: unknown, origin?: string): PaymentSes
     }
     if (s.status === "succeeded") {
         receipt(s.receipt, s.mode, s.options as Option[]);
-        if (!["confirmed", "reconciling", "disputed"].includes(s.evidenceStatus as string))
+        if (
+            !["confirmed", "reconciling", "disputed"].includes(s.evidenceStatus as string) &&
+            !(s.mode === "payment" && s.evidenceStatus === "provisional")
+        )
             return invalid();
     } else if (s.receipt !== null || s.evidenceStatus !== null) return invalid();
     const e = object(s.exceptionSummary, ["count", "unresolvedCount"]);

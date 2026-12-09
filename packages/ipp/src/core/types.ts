@@ -19,7 +19,7 @@ export type Mode = "payment" | "credit";
 export type RequestStatus = "requires_action" | "processing" | "succeeded" | "failed";
 export type SessionStatus = "open" | RequestStatus;
 export type FailureReason = "expired" | "closed" | null;
-export type EvidenceStatus = "confirmed" | "reconciling" | "disputed" | null;
+export type EvidenceStatus = "confirmed" | "provisional" | "reconciling" | "disputed" | null;
 export interface Link<M extends "GET" | "POST" = "GET" | "POST"> {
     href: string;
     method: M;
