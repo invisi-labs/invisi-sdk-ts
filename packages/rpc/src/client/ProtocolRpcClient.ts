@@ -50,6 +50,11 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
     #deployment: Readonly<ProtocolDeployment> | undefined;
     #nextId = 1;
     #explicitDeployment: boolean;
+    #historyBatch?: {
+        roots: Map<bigint, Promise<unknown[]>>;
+        signal?: AbortSignal;
+        pending?: Promise<{ indexedHead: unknown; finality: unknown }>;
+    };
     constructor(connection: string | ProtocolRpcClientOptions) {
         const options = typeof connection === "string" ? { url: connection } : connection;
         endpoint(options);
@@ -66,6 +71,14 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
             reader,
         });
         client.#explicitDeployment = this.#explicitDeployment;
+        return client;
+    }
+
+    /** @internal The caller must fence the observed reader before persisting history. */
+    withHistoryReader(source: ProtocolRpcReader, observed: ProtocolRpcReader): ProtocolRpcClient {
+        if (this.reader !== source) return this;
+        const client = this.withReader(observed);
+        client.#historyBatch = { roots: new Map() };
         return client;
     }
 
@@ -364,6 +377,17 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
         options: { signal?: AbortSignal }
     ) {
         this.context(context);
+        const batch = this.#historyBatch;
+        if (batch?.pending && batch.signal === options.signal) return batch.pending;
+        const pending = this.loadStatusMetadata(options);
+        if (batch && !batch.pending) {
+            batch.pending = pending;
+            if (options.signal) batch.signal = options.signal;
+        }
+        return pending;
+    }
+
+    private async loadStatusMetadata(options: { signal?: AbortSignal }) {
         const status = object(await this.rpc("invisi_getStatus", [], options.signal));
         if (status.apiVersion !== "v1" || status.protocolVersion !== "1")
             invalid("Unsupported protocol RPC version");
@@ -911,7 +935,7 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
                 invalid("Requested membership block is not canonical");
         };
         fence(canonical);
-        const rootReads = new Map<bigint, Promise<unknown[]>>();
+        const rootReads = this.#historyBatch?.roots ?? new Map<bigint, Promise<unknown[]>>();
         const rootsFor = (tree: bigint) => {
             let result = rootReads.get(tree);
             if (!result) {

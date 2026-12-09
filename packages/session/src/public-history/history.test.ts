@@ -1,3 +1,5 @@
+import { MerkleFixture } from "../../../../test-support/merkle-fixture";
+import { encodeNoteLogs, noteLogs } from "../../../../test-support/note-event-fixtures";
 import { expect, it, vi } from "vitest";
 import type { ChainReader, ProtocolDataProvider } from "@invisi-labs/protocol";
 import type { Protocol } from "@invisi-labs/rpc";
@@ -17,6 +19,7 @@ function fixture(broken?: bigint) {
     let active = 0;
     let peak = 0;
     const reader = {
+        getChainId: async () => 97n,
         getBlock: vi.fn(async (number: bigint) => {
             peak = Math.max(peak, ++active);
             try {
@@ -105,6 +108,26 @@ it("uses optional batch headers and rejects partial or out-of-order results befo
         );
         expect((await f.history.snapshot()).coverage).toEqual([]);
     }
+});
+
+it("hands a full 256-block public page to the bulk reader in one call", async () => {
+    const { history } = fixture();
+    const end = 355n;
+    const rpc = history.options.protocolRpc;
+    rpc.getStatus = async () => ({ indexedHead: block(end) });
+    rpc.getNoteUpdates = async () => ({ block: block(end), notes: [] });
+    rpc.getCreditTransitions = async () => ({ block: block(end), transitions: [] });
+    const getBlocks = vi.fn(async (numbers: readonly bigint[]) => numbers.map(block));
+    history.options.reader.getBlocks = getBlocks;
+
+    const { page } = await history.acquirePage(100n, end, { pageSize: 256 });
+
+    expect(getBlocks.mock.calls).toEqual([
+        [Array.from({ length: 256 }, (_, index) => 100n + BigInt(index))],
+    ]);
+    expect(page.headers).toEqual(
+        Array.from({ length: 256 }, (_, index) => block(100n + BigInt(index)))
+    );
 });
 
 it.runIf(!!process.env.WALLET_PERF)(
@@ -231,3 +254,104 @@ it("refuses malformed canonical batches and rewinds after a cached anchor change
     expect(state.pages.some((page) => page.block.number === last)).toBe(false);
     expect(batch.mock.calls.every(([numbers]) => numbers.length <= 20)).toBe(true);
 });
+
+it.each(["valid", "short", "reordered", "tampered", "reorg", "chain changed"] as const)(
+    "checks every proof before committing public coverage with a %s batch",
+    async (response) => {
+        const { history } = fixture();
+        const { reader, protocolRpc, protocol } = history.options;
+        const anchor = block(115n);
+        const hash = hex(999n);
+        const commitments = [hex(1n), hex(2n)];
+        const tokenAddress = `0x${"22".repeat(20)}` as const;
+        const tree = await MerkleFixture.create();
+        for (const commitment of commitments) await tree.insert(BigInt(commitment));
+        const root = hex(tree.getRoot());
+        const proofs = commitments.map((leaf, leafIndex) => ({
+            treeId: 1n,
+            leafIndex,
+            leaf,
+            root,
+            path: tree.getProof(leafIndex).merklePath,
+            block: anchor,
+        }));
+        protocolRpc.getNoteUpdates = async () => ({
+            block: anchor,
+            notes: commitments.map((commitment, leafIndex) => ({
+                block: anchor,
+                transactionHash: hash,
+                tokenAddress,
+                treeId: 1n,
+                leafIndex,
+                commitment,
+                ciphertext: "0x",
+                clue: "0x",
+                logIndex: 3,
+                kind: "note",
+            })),
+        });
+        reader.getReceipt = async () => ({
+            block: anchor,
+            transactionHash: hash,
+            status: "success",
+            logs: encodeNoteLogs(
+                noteLogs(
+                    protocol.context,
+                    {
+                        token: tokenAddress,
+                        commitments,
+                        deliveries: commitments.map(() => ({ ciphertext: "0x", clue: "0x" })),
+                    },
+                    { transactionHash: hash }
+                )
+            ),
+        });
+        const knownRoot = vi.fn(
+            async (...[, , candidate]: Parameters<ChainReader["isKnownRoot"]>) => candidate === root
+        );
+        reader.isKnownRoot = knownRoot;
+        const batch = vi.fn(async () => {
+            if (response === "short") return proofs.slice(0, 1);
+            if (response === "reordered") return [...proofs].reverse();
+            if (response === "tampered") {
+                const second = proofs[1]!;
+                return [proofs[0]!, { ...second, path: [7n, ...second.path.slice(1)] }];
+            }
+            if (response === "reorg")
+                reader.getBlock = async (number) => ({ ...block(number), hash: hex(1000n) });
+            if (response === "chain changed")
+                reader.getChainId = async () => protocol.context.chainId + 1n;
+            return proofs;
+        });
+        protocolRpc.getMemberships = batch;
+        protocolRpc.getMembership = vi.fn(async () => {
+            throw Error("unexpected unbatched membership request");
+        });
+        const scan = history.acquirePage(115n, 115n);
+        if (response === "valid") {
+            expect((await scan).page.verifiedPositions).toHaveLength(2);
+        } else {
+            const errors = {
+                short: "incomplete public membership batch",
+                reordered: "membership context/root mismatch",
+                tampered: "membership path does not produce canonical root",
+                reorg: "canonical history changed during synchronization",
+                "chain changed": "history chain changed during synchronization",
+            };
+            await expect(scan).rejects.toThrow(errors[response]);
+            expect((await history.snapshot()).coverage).toEqual([]);
+        }
+        expect(knownRoot).toHaveBeenCalledTimes(
+            response === "short" || response === "reordered" ? 0 : 1
+        );
+        expect(batch).toHaveBeenCalledOnce();
+        expect(batch).toHaveBeenCalledWith(
+            protocol.context,
+            commitments.map((commitment, leafIndex) =>
+                expect.objectContaining({ treeId: 1n, leafIndex, commitment })
+            ),
+            anchor
+        );
+        expect(protocolRpc.getMembership).not.toHaveBeenCalled();
+    }
+);

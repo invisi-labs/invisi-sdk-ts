@@ -8,7 +8,7 @@ import type {
     TransactionContext,
 } from "@invisi-labs/protocol";
 export async function verifyMembership(
-    reader: ChainReader,
+    reader: Pick<ChainReader, "isKnownRoot">,
     context: TransactionContext,
     block: CanonicalBlock,
     input: { treeId: bigint; leafIndex: number; commitment: Hex },

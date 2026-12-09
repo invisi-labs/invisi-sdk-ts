@@ -80,6 +80,63 @@ interface Coordinator {
     listeners: Set<HistoryProgressListener>;
 }
 const coordinators = new WeakMap<PublicHistoryStore, Map<string, Coordinator>>();
+function observeHistoryPage(reader: ChainReader, headers: CanonicalBlock[], chainId: bigint) {
+    const indexed = new Map(headers.map((header) => [header.number, header]));
+    const blocks = new Map<bigint, Promise<CanonicalBlock>>();
+    const roots = new Map<string, Promise<boolean>>();
+    const observed = {
+        getBlock(number: bigint) {
+            let pending = blocks.get(number);
+            if (!pending) {
+                const header = indexed.get(number);
+                pending = header ? Promise.resolve(header) : reader.getBlock(number);
+                blocks.set(number, pending);
+            }
+            return pending;
+        },
+        async isKnownRoot(...args: Parameters<ChainReader["isKnownRoot"]>) {
+            const [scope, tree, root, block] = args;
+            const key = [
+                scope.chainId,
+                scope.protocolAddress.toLowerCase(),
+                tree,
+                root.toLowerCase(),
+                block.number,
+                block.hash.toLowerCase(),
+                block.parentHash.toLowerCase(),
+                block.timestamp,
+            ].join(":");
+            let pending = roots.get(key);
+            if (!pending) {
+                pending = reader.isKnownRoot(...args);
+                roots.set(key, pending);
+            }
+            return pending;
+        },
+        ...(reader.getBlockByTag ? { getBlockByTag: reader.getBlockByTag.bind(reader) } : {}),
+    };
+    return {
+        reader: observed,
+        async fence(end: CanonicalBlock) {
+            if ((await reader.getChainId()) !== chainId)
+                throw Error("history chain changed during synchronization");
+            const checked = new Map(blocks);
+            checked.set(end.number, Promise.resolve(end));
+            for (const [number, observation] of checked) {
+                const before = await observation;
+                const live = await reader.getBlock(number);
+                if (
+                    live.number !== before.number ||
+                    live.hash !== before.hash ||
+                    live.parentHash !== before.parentHash ||
+                    live.timestamp !== before.timestamp
+                )
+                    throw Error("canonical history changed during synchronization");
+            }
+        },
+    };
+}
+
 /** One coordinator is shared by all accounts using the same public store/deployment. */
 export class PublicHistory {
     readonly scope: PublicHistoryScope;
@@ -368,15 +425,8 @@ export class PublicHistory {
             const next = snapshot.pages.find((p) => p.fromBlock > cursor);
             if (next && next.fromBlock <= end) end = next.fromBlock - 1n;
             this.report("download", "processing", target, snapshot.through);
-            const range = { fromBlock: cursor, toBlock: end };
-            const { notes, credits } = protocolRpc.getHistoryUpdates
-                ? await protocolRpc.getHistoryUpdates(protocol.context, range)
-                : await Promise.all([
-                      protocolRpc.getNoteUpdates(protocol.context, range),
-                      protocolRpc.getCreditTransitions(protocol.context, range),
-                  ]).then(([notes, credits]) => ({ notes, credits }));
             const headers: CanonicalBlock[] = [];
-            const width = reader.getBlocks ? 20n : 8n;
+            const width = reader.getBlocks ? 256n : 8n;
             for (let start = cursor; start <= end; start += width) {
                 const count = Number(end - start + 1n < width ? end - start + 1n : width);
                 const numbers = Array.from({ length: count }, (_, index) => start + BigInt(index));
@@ -394,6 +444,19 @@ export class PublicHistory {
                     headers.push(header);
                 }
             }
+            const observed = observeHistoryPage(reader, headers, protocol.context.chainId);
+            const batchRpc: ProtocolDataProvider =
+                "withHistoryReader" in protocolRpc &&
+                typeof protocolRpc.withHistoryReader === "function"
+                    ? protocolRpc.withHistoryReader(this.options.reader, observed.reader)
+                    : protocolRpc;
+            const range = { fromBlock: cursor, toBlock: end };
+            const { notes, credits } = batchRpc.getHistoryUpdates
+                ? await batchRpc.getHistoryUpdates(protocol.context, range)
+                : await Promise.all([
+                      batchRpc.getNoteUpdates(protocol.context, range),
+                      batchRpc.getCreditTransitions(protocol.context, range),
+                  ]).then(([notes, credits]) => ({ notes, credits }));
             const block = headers.at(-1)!;
             if (
                 notes.block.number !== end ||
@@ -428,37 +491,54 @@ export class PublicHistory {
             const logs = receipts.flatMap((r) =>
                 readProtocolLogs(r, protocol.context.protocolAddress)
             );
-            const candidates = extractDeliveryCandidates(logs, protocol.context, end);
-            const verifiedPositions = new Set<string>();
-            for (const candidate of candidates) {
-                const key = historyPosition(
-                    candidate.treeId,
-                    candidate.leafIndex,
-                    candidate.commitment
-                );
-                if (verifiedPositions.has(key)) continue;
-                const proof = await protocolRpc.getMembership(protocol.context, candidate, block);
-                await verifyMembership(
-                    reader,
-                    { ...protocol.context, tokenAddress: candidate.tokenAddress },
-                    block,
+            const candidates = new Map(
+                extractDeliveryCandidates(logs, protocol.context, end).map((candidate) => [
+                    historyPosition(candidate.treeId, candidate.leafIndex, candidate.commitment),
                     candidate,
-                    proof
+                ])
+            );
+            const positions = [...candidates];
+            const verified: {
+                candidate: (typeof positions)[number][1];
+                proof: Awaited<ReturnType<ProtocolDataProvider["getMembership"]>>;
+            }[] = [];
+            for (let offset = 0; offset < positions.length; offset += 256) {
+                const batch = positions.slice(offset, offset + 256);
+                const proofs = await batchRpc.getMemberships?.(
+                    protocol.context,
+                    batch.map(([, candidate]) => candidate),
+                    block
                 );
-                this.#preparationCapture?.rememberMembership(candidate, proof);
-                verifiedPositions.add(key);
+                if (proofs && proofs.length !== batch.length)
+                    throw Error("incomplete public membership batch");
+                for (const [index, [, candidate]] of batch.entries()) {
+                    const proof = proofs
+                        ? proofs[index]!
+                        : await batchRpc.getMembership(protocol.context, candidate, block);
+                    await verifyMembership(
+                        observed.reader,
+                        { ...protocol.context, tokenAddress: candidate.tokenAddress },
+                        block,
+                        candidate,
+                        proof
+                    );
+                    verified.push({ candidate, proof });
+                }
             }
-            if ((await reader.getBlock(end)).hash !== block.hash)
+            if (end === target && block.hash !== targetBlock.hash)
                 throw Error("canonical history changed during synchronization");
+            await observed.fence(block);
             const page = {
                 fromBlock: cursor,
                 block,
                 headers,
                 receipts,
                 logs,
-                verifiedPositions: [...verifiedPositions],
+                verifiedPositions: positions.map(([key]) => key),
             };
             snapshot = await store.append(this.scope, page, snapshot.generation);
+            for (const { candidate, proof } of verified)
+                this.#preparationCapture?.rememberMembership(candidate, proof);
             this.report("commit", "committed", target, snapshot.through);
             if (capture) {
                 capture(page, snapshot.generation);
