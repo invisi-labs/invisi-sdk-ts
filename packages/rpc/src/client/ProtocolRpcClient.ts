@@ -82,6 +82,20 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
         return client;
     }
 
+    /** @internal Both observations are authenticated by the history reader. */
+    async getHistoryHeads(context: DeploymentContext, reader: ProtocolRpcReader) {
+        if (reader !== this.reader || !reader.getTrustedLatestBlock) return undefined;
+        const indexedHead = await this.getIndexedHead(context);
+        if (!indexedHead) return { indexedHead, knownHead: null };
+        const latest = await reader.getTrustedLatestBlock();
+        if (latest.number === indexedHead.number && latest.hash !== indexedHead.hash)
+            invalid("RPC indexed and live heads disagree");
+        return {
+            indexedHead,
+            knownHead: latest.number > indexedHead.number ? latest : indexedHead,
+        };
+    }
+
     /** @internal Restricted trusted chain transport; explicit publisher pins are mandatory. */
     trustedChainState(
         context: DeploymentContext

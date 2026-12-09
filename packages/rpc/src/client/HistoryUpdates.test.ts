@@ -1,5 +1,5 @@
-import { expect, it } from "vitest";
-import { setup, status, context, h } from "./ProtocolRpcClient-fixtures";
+import { expect, it, vi } from "vitest";
+import { block, setup, status, context, h } from "./ProtocolRpcClient-fixtures";
 it("shares deployment status only within one combined public history page", async () => {
     const f = setup((method) =>
         method === "invisi_getStatus"
@@ -66,3 +66,39 @@ it("rejects individually valid streams acquired from different canonical snapsho
         f.client.getHistoryUpdates(context, { fromBlock: 1n, toBlock: 9n })
     ).rejects.toThrow("history stream anchors differ");
 });
+
+it.each(["same reader", "different reader", "different fork"] as const)(
+    "reuses authenticated head observations with %s",
+    async (mode) => {
+        const reader = {
+            getBlock: vi.fn(async () => block),
+            getTrustedLatestBlock: vi.fn(async () =>
+                mode === "different fork"
+                    ? { ...block, hash: h(999) }
+                    : { ...block, number: block.number + 1n, parentHash: block.hash, hash: h(11) }
+            ),
+            isKnownRoot: async () => true,
+        };
+        const { client, requests } = setup(() => status(), { reader });
+        const observation = client.getHistoryHeads(
+            context,
+            mode === "different reader" ? { ...reader } : reader
+        );
+        if (mode === "different reader") {
+            await expect(observation).resolves.toBeUndefined();
+            expect(requests).toHaveLength(0);
+            return;
+        }
+        if (mode === "different fork") {
+            await expect(observation).rejects.toThrow("indexed and live heads disagree");
+        } else {
+            await expect(observation).resolves.toMatchObject({
+                indexedHead: block,
+                knownHead: { number: 11n, hash: h(11) },
+            });
+        }
+        expect(requests.map((request) => request.method)).toEqual(["invisi_getStatus"]);
+        expect(reader.getBlock.mock.calls).toHaveLength(1);
+        expect(reader.getTrustedLatestBlock).toHaveBeenCalledOnce();
+    }
+);

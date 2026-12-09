@@ -296,6 +296,23 @@ export class PublicHistory {
         }
         return store.rewind(this.scope, ancestor, ancestorBlock);
     }
+    private async readAndObserveHead(): Promise<CanonicalBlock | null> {
+        const { reader, protocolRpc, protocol } = this.options;
+        const heads:
+            { indexedHead: CanonicalBlock | null; knownHead: CanonicalBlock | null } | undefined =
+            "getHistoryHeads" in protocolRpc && typeof protocolRpc.getHistoryHeads === "function"
+                ? await protocolRpc.getHistoryHeads(protocol.context, reader)
+                : undefined;
+        if (heads) {
+            if (heads.indexedHead && heads.knownHead)
+                await this.storeObservedHeads(heads.indexedHead, heads.knownHead);
+            return heads.indexedHead;
+        }
+        const indexed = await readIndexedHead(protocolRpc, protocol.context);
+        await this.observeHead(indexed);
+        return indexed;
+    }
+
     private async observeHead(indexedHead: CanonicalBlock | null) {
         if (!indexedHead) return;
         const reader = this.options.reader,
@@ -307,6 +324,9 @@ export class PublicHistory {
                 ? await reader.getLatestBlockNumber()
                 : indexed.number;
         const known = height > indexed.number ? await reader.getBlock(height) : indexed;
+        await this.storeObservedHeads(indexed, known);
+    }
+    private async storeObservedHeads(indexed: CanonicalBlock, known: CanonicalBlock) {
         await this.options.store.noteHead(this.scope, indexed, known);
         if (this.#preparationCapture) this.#preparationCapture.anchor = structuredClone(known);
     }
@@ -320,11 +340,7 @@ export class PublicHistory {
             this.#preparationCapture?.reader(this.options.reader) ?? this.options.reader
         );
         const before = await this.reconcile();
-        const indexedHead = await readIndexedHead(
-            this.options.protocolRpc,
-            this.options.protocol.context
-        );
-        await this.observeHead(indexedHead);
+        const indexedHead = await this.readAndObserveHead();
         const target = settings.toBlock ?? indexedHead?.number;
         if (
             target === undefined ||
@@ -378,8 +394,7 @@ export class PublicHistory {
         await protocol.validateDeployment(reader);
         const original = await this.snapshot();
         let snapshot = await this.reconcile();
-        const indexedHead = observation ?? (await readIndexedHead(protocolRpc, protocol.context));
-        if (!observation) await this.observeHead(indexedHead);
+        const indexedHead = observation ?? (await this.readAndObserveHead());
         if (!indexedHead) throw Error("Protocol RPC has not indexed history");
         const target = settings.toBlock ?? indexedHead.number;
         let cursor =

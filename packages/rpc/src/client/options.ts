@@ -7,6 +7,7 @@ export interface ProtocolRpcReader {
     getBlockByTag?(
         tag: import("@invisi-labs/protocol").FinalityTag
     ): Promise<CanonicalBlock | null>;
+    getTrustedLatestBlock?(): Promise<CanonicalBlock>;
     isKnownRoot(
         context: DeploymentContext,
         treeId: bigint,

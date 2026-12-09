@@ -223,10 +223,13 @@ export class TrustedProvider implements ChainReader {
         }
         return blocks;
     }
+    async getTrustedLatestBlock() {
+        const block = await this.getBlockByTag("latest");
+        check(block, "trusted header not found");
+        return block;
+    }
     async getLatestBlockNumber() {
-        const b = await this.getBlockByTag("latest");
-        check(b, "trusted header not found");
-        return b.number;
+        return (await this.getTrustedLatestBlock()).number;
     }
     async getChainId() {
         await this.getLatestBlockNumber();
