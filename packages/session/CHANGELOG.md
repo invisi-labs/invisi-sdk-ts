@@ -1,5 +1,9 @@
 # @invisi-labs/session
 
+## 1.3.10
+
+- Share canonical observations within each public-history page and reuse authenticated indexed/live heads to reduce duplicate RPC reads. Recheck the chain and live observed headers before persisting a page, retaining reorganization detection, recovery and custom-provider compatibility.
+
 ## 1.3.8
 
 - Use lightweight indexed-head reads and deduplicate and batch live canonical history anchors during wallet and public-history synchronization. Retain canonical validation, reorganization rewind and compatibility fallbacks for custom providers and readers.

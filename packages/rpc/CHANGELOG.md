@@ -1,5 +1,9 @@
 # @invisi-labs/rpc
 
+## 1.3.10
+
+- Reuse status metadata and canonical root observations within history pages, and reuse authenticated indexed/live heads for synchronization. Retain scoped readers, canonical validation and fallback behavior for custom providers.
+
 ## 1.3.8
 
 - Read canonical indexed heads without unrelated primary finality-tag queries for synchronization and membership preparation. Batch live canonical anchor checks with bounded fallback for unsupported batching; retain full finality validation in getStatus and canonical anchor verification.

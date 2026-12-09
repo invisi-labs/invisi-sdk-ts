@@ -1,5 +1,9 @@
 # @invisi-labs/prover
 
+## 1.3.10
+
+- Align exact sibling dependencies with the fixed SDK 1.3.10 release group. Native/WASM proving interfaces and authenticated resource pins are unchanged.
+
 ## 1.3.8
 
 - Align exact sibling dependencies with the fixed 1.3.8 SDK release group for synchronization request reduction; existing public behavior is unchanged.

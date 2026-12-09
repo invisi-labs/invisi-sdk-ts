@@ -1,5 +1,9 @@
 # @invisi-labs/primitives
 
+## 1.3.10
+
+- Release with the fixed SDK 1.3.10 package group. Cryptographic formats and wallet identities are unchanged.
+
 ## 1.3.8
 
 - Release with the fixed SDK 1.3.8 package group. Cryptographic formats and wallet identities are unchanged.

@@ -1,5 +1,9 @@
 # @invisi-labs/sdk
 
+## 1.3.10
+
+- Accept the minimal known-root reader used by page-scoped membership verification while retaining proof validation. Align exact sibling dependencies with the 1.3.10 release group.
+
 ## 1.3.8
 
 - Align exact sibling dependencies with the fixed 1.3.8 SDK release group for synchronization request reduction; existing public behavior is unchanged.

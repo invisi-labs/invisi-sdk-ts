@@ -1,5 +1,9 @@
 # @invisi-labs/protocol
 
+## 1.3.10
+
+- Align exact primitives dependencies with the fixed SDK 1.3.10 release group. Contract interfaces and protocol identities are unchanged.
+
 ## 1.3.8
 
 - Add optional indexed-head and live canonical-header batch interfaces for synchronization, retaining compatibility with existing data providers and chain readers.
