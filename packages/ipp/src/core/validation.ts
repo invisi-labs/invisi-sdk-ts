@@ -85,8 +85,9 @@ export function parsePaymentSession(value: unknown, origin?: string): PaymentSes
     if (s.status === "succeeded") {
         receipt(s.receipt, s.mode, s.options as Option[]);
         if (
-            !["confirmed", "reconciling", "disputed"].includes(s.evidenceStatus as string) &&
-            !(s.mode === "payment" && s.evidenceStatus === "provisional")
+            !["confirmed", "provisional", "reconciling", "disputed"].includes(
+                s.evidenceStatus as string
+            )
         )
             return invalid();
     } else if (s.receipt !== null || s.evidenceStatus !== null) return invalid();

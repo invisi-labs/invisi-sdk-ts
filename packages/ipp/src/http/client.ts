@@ -126,17 +126,12 @@ export class IppClient {
             ] as const)
                 if (stable(old[key]) !== stable(s[key])) return invalid();
             if (old.activeRequestId && old.activeRequestId !== s.activeRequestId) return invalid();
-            const wasProvisional = old.evidenceStatus === "provisional";
             if (
-                (old.status === "failed" || (old.status === "succeeded" && !wasProvisional)) &&
+                ["succeeded", "failed"].includes(old.status) &&
                 (old.status !== s.status || old.failureReason !== s.failureReason)
             )
                 return invalid();
-            if (wasProvisional && s.evidenceStatus === "reconciling") return invalid();
-            if (!wasProvisional && old.status === "succeeded" && s.evidenceStatus === "provisional")
-                return invalid();
-            if (!wasProvisional && old.receipt && stable(old.receipt) !== stable(s.receipt))
-                return invalid();
+            if (old.receipt && stable(old.receipt) !== stable(s.receipt)) return invalid();
         }
         if (this.#request) {
             assertRequestMatchesSession(this.#request, s);
@@ -173,25 +168,16 @@ export class IppClient {
         if (this.#requestUrl) this.#assertUrl(this.#requestUrl, r);
         if (this.#session.receipt) assertReceiptMatchesRequest(this.#session.receipt, r);
         if (this.#option && r.optionId !== this.#option) return invalid();
-        if (
-            r.mode === "payment" &&
-            r.status !== "succeeded" &&
-            this.#session.status === "succeeded" &&
-            this.#session.evidenceStatus !== null &&
-            this.#session.evidenceStatus !== "provisional"
-        )
-            return invalid();
-        const old = this.#request;
-        if (old) {
+        if (this.#request) {
             const frozen = (v: Request) => {
                 const { status: _s, failureReason: _f, links: _l, ...terms } = v;
                 return terms;
             };
-            if (stable(frozen(r)) !== stable(frozen(old))) return invalid();
+            if (stable(frozen(r)) !== stable(frozen(this.#request))) return invalid();
             if (
-                (old.status === "failed" ||
-                    (old.mode !== "payment" && old.status === "succeeded")) &&
-                (r.status !== old.status || r.failureReason !== old.failureReason)
+                ["succeeded", "failed"].includes(this.#request.status) &&
+                (r.status !== this.#request.status ||
+                    r.failureReason !== this.#request.failureReason)
             )
                 return invalid();
         }
