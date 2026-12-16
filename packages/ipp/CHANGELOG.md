@@ -1,5 +1,9 @@
 # @invisi-labs/ipp
 
+## 1.3.11
+
+- Accept provisional payment evidence for succeeded sessions with valid receipts. Keep polling until confirmed success or failure, while preserving immutable terminal session state and frozen receipts across refreshes.
+
 ## 1.3.10
 
 - Align exact sibling dependencies with the fixed SDK 1.3.10 release group. Existing integration behavior is unchanged.

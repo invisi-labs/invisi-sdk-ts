@@ -1,5 +1,9 @@
 # @invisi-labs/sdk
 
+## 1.3.11
+
+- Align exact sibling dependencies with the fixed SDK 1.3.11 release group for IPP provisional-result support. Existing integration interfaces and protocol identities are unchanged.
+
 ## 1.3.10
 
 - Accept the minimal known-root reader used by page-scoped membership verification while retaining proof validation. Align exact sibling dependencies with the 1.3.10 release group.

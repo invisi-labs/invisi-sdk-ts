@@ -1,5 +1,9 @@
 # @invisi-labs/session
 
+## 1.3.11
+
+- Align exact sibling dependencies with the fixed SDK 1.3.11 release group for IPP provisional-result support. Existing integration interfaces and protocol identities are unchanged.
+
 ## 1.3.10
 
 - Share canonical observations within each public-history page and reuse authenticated indexed/live heads to reduce duplicate RPC reads. Recheck the chain and live observed headers before persisting a page, retaining reorganization detection, recovery and custom-provider compatibility.
