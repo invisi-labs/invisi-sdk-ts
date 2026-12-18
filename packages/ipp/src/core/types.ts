@@ -30,7 +30,7 @@ export interface PaymentSession {
     mode: Mode;
     sessionId: string;
     status: SessionStatus;
-    merchant: { name: string };
+    merchant: { name: string; logoUrl?: string };
     description?: string;
     returnUrl?: string;
     options: Option[];

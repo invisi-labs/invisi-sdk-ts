@@ -22,6 +22,7 @@ import {
     assertReceiptMatchesRequest,
     assertRequestLinksSafe,
     assertRequestMatchesSession,
+    filterMerchantLogo,
     parseCheckout,
     parseCheckoutEntry,
     parseCredential,
@@ -94,7 +95,7 @@ export class IppClient {
             await readIppResponse(response),
             new URL(sessionUrl).origin
         );
-        client.#assertSessionLinks(client.#session);
+        client.#checkSessionLinks(client.#session);
         if (client.#session.links.request) client.#requestUrl = client.#session.links.request.href;
         return client;
     }
@@ -110,16 +111,16 @@ export class IppClient {
             [200]
         );
         const s = parsePaymentSession(value, this.#origin);
-        this.#assertSessionLinks(s);
+        this.#checkSessionLinks(s);
         this.#retryAfterMs = retryAfter(response.headers.get("Retry-After"));
         const old = this.#session;
         if (old) {
+            if (old.merchant.name !== s.merchant.name) return invalid();
             for (const key of [
                 "sessionId",
                 "mode",
                 "createdAt",
                 "expiresAt",
-                "merchant",
                 "description",
                 "returnUrl",
                 "options",
@@ -150,20 +151,19 @@ export class IppClient {
             for (const secret of methodValidation(request.method).privateValues(request))
                 assertNoSecret(url, secret);
     }
-    #assertSessionLinks(session: PaymentSession, request = this.#request): void {
+    #checkSessionLinks(session: PaymentSession, request = this.#request): void {
         this.#assertUrl(session.links.confirm.href, request);
         if (session.links.request) this.#assertUrl(session.links.request.href, request);
-        assertReturnUrlNoSecret(session.returnUrl, this.#token);
-        if (request)
-            for (const secret of methodValidation(request.method).privateValues(request))
-                assertReturnUrlNoSecret(session.returnUrl, secret);
+        const secrets = [this.#token];
+        if (request) secrets.push(...methodValidation(request.method).privateValues(request));
+        for (const secret of secrets) assertReturnUrlNoSecret(session.returnUrl, secret);
+        filterMerchantLogo(session.merchant, secrets);
     }
     #accept(value: unknown): Request {
         const r = parsePaymentRequest(value, this.#origin);
         assertRequestLinksSafe(r, this.#token);
         if (!this.#session) return invalid();
         assertRequestMatchesSession(r, this.#session);
-        this.#assertSessionLinks(this.#session, r);
         this.#assertUrl(this.#url, r);
         if (this.#requestUrl) this.#assertUrl(this.#requestUrl, r);
         if (this.#session.receipt) assertReceiptMatchesRequest(this.#session.receipt, r);
@@ -181,6 +181,7 @@ export class IppClient {
             )
                 return invalid();
         }
+        this.#checkSessionLinks(this.#session, r);
         this.#request = r;
         this.#option = r.optionId;
         return structuredClone(r);

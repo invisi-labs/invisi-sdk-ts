@@ -58,6 +58,33 @@ it("returns independent responses without modifying caller messages", () => {
     expect(raw.requestHash).toBe("extra");
 });
 
+it("keeps cross-origin HTTPS logos and drops invalid logos without changing the input", () => {
+    const s = session("credit");
+    const url = "https://cdn.example/store.png";
+    const merchant = { ...s.merchant, logoUrl: url };
+    const parsed = ipp.parsePaymentSession(withExtensions({ ...s, merchant }), origin);
+    expect(parsed.merchant).toStrictEqual(merchant);
+    for (const logoUrl of [
+        null,
+        "",
+        42,
+        {},
+        "/logo.png",
+        "http://cdn.example/store.png",
+        "https://user:pass@cdn.example/store.png",
+        "https://cdn.example/%ZZ",
+        `${url}?v=1`,
+        `${url}#icon`,
+        `${url}?`,
+        `${url}#`,
+    ]) {
+        const input = { ...s, merchant: { ...s.merchant, logoUrl } };
+        expect(ipp.parsePaymentSession(input, origin)).toStrictEqual(s);
+        expect(input.merchant.logoUrl).toBe(logoUrl);
+    }
+    expect(() => ipp.parsePaymentSession({ ...s, merchant: { logoUrl: url } })).toThrow();
+});
+
 it.each(["payment", "credit"] as const)("discards nested %s response extensions", (mode) => {
     const s = session(mode);
     const r = request(mode);

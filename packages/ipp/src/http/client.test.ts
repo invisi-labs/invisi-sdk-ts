@@ -4,6 +4,7 @@ import {
     IppError,
     parsePaymentRequest,
     parsePaymentSession,
+    paymentRequiredResponse,
     type Credential,
     type Mode,
 } from "../index";
@@ -70,6 +71,54 @@ it("treats null and omitted session descriptions equivalently across reads", asy
         expect(await client.readSession()).toEqual(omitted);
     }
 });
+it("allows logos to change across 402 and reads while freezing the merchant name", async () => {
+    const s = session();
+    const first = { ...s, merchant: { ...s.merchant, logoUrl: "https://cdn.example/one.png" } };
+    const next = { ...s, merchant: { ...s.merchant, logoUrl: "https://cdn.example/two.png" } };
+    const entry = paymentRequiredResponse(first, checkout());
+    expect(await entry.clone().json()).toStrictEqual(first);
+    const h = transport([
+        json(next),
+        json(s),
+        json(first),
+        json({ ...first, merchant: { ...first.merchant, name: "Other Store" } }),
+    ]);
+    const client = await IppClient.fromPaymentRequired(entry, { fetch: h.fetcher });
+    for (const expected of [next, s, first])
+        await expect(client.readSession()).resolves.toStrictEqual(expected);
+    await expect(client.readSession()).rejects.toMatchObject({ code: "invalid_message" });
+    expect(h.calls.every(({ url }) => url === sessionUrl)).toBe(true);
+});
+
+it("drops logos containing known session or credit secrets without blocking recovery", async () => {
+    const s = session("credit");
+    const active = {
+        ...s,
+        status: "requires_action",
+        activeRequestId: "req_test",
+        links: { ...s.links, request: { href: `${origin}/read`, method: "GET" } },
+    };
+    const withLogo = (secret: string) => ({
+        ...active,
+        merchant: { ...s.merchant, logoUrl: `https://cdn.example/${secret}.png` },
+    });
+    const entry = paymentRequiredResponse(withLogo(`%45${token.slice(1)}`), checkout());
+    expect(await entry.json()).toStrictEqual(active);
+    const recovery = new Response(JSON.stringify(withLogo(hash)), {
+        status: 402,
+        headers: entry.headers,
+    });
+    const h = transport([
+        json(request("credit")),
+        json(withLogo(token)),
+        json(withLogo(hash)),
+        json(withLogo(`%30${hash.slice(1)}`)),
+    ]);
+    const client = await IppClient.fromPaymentRequired(recovery, { fetch: h.fetcher });
+    await expect(client.readRequest()).resolves.toStrictEqual(request("credit"));
+    for (let i = 0; i < 3; i++) await expect(client.readSession()).resolves.toStrictEqual(active);
+});
+
 it("rejects cross-origin Location and unsafe links before sending credentials", async () => {
     const h = transport([
         json(session()),

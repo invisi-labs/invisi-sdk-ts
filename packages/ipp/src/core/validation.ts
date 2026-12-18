@@ -14,6 +14,7 @@ import {
     status,
     bearer,
     assertNoSecret,
+    assertReturnUrlNoSecret,
     type ObjectValue,
     type UnknownFieldPolicy,
 } from "./values";
@@ -56,6 +57,18 @@ function receipt(value: unknown, selectedMode: "payment" | "credit", options: Op
     return invalid();
 }
 
+export function filterMerchantLogo(merchant: ObjectValue, secrets: string[] = []): void {
+    if (!Object.hasOwn(merchant, "logoUrl")) return;
+    try {
+        const url = apiUrl(merchant.logoUrl);
+        if (/[?#]/.test(url)) return invalid();
+        for (const secret of secrets) assertReturnUrlNoSecret(url, secret);
+    } catch (error) {
+        if (!(error instanceof IppError) || error.code !== "invalid_message") throw error;
+        delete merchant.logoUrl;
+    }
+}
+
 export function parsePaymentSession(value: unknown, origin?: string): PaymentSession {
     const s = object(
         cloneResponse(value),
@@ -82,7 +95,12 @@ export function parsePaymentSession(value: unknown, origin?: string): PaymentSes
     mode(s.mode);
     text(s.sessionId);
     status(s, true);
-    text(object(s.merchant, ["name"], { unknownFields: "discard" }).name);
+    const merchant = object(s.merchant, ["name"], {
+        optional: ["logoUrl"],
+        unknownFields: "discard",
+    });
+    text(merchant.name);
+    filterMerchantLogo(merchant);
     if (s.description !== null && s.description !== undefined) text(s.description);
     if (s.returnUrl !== undefined) returnUrl(s.returnUrl);
     options(s.options, s.mode, "discard");

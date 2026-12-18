@@ -8,6 +8,7 @@ import {
 import { invalid } from "../core/errors";
 import { sendIpp, type HttpOptions } from "./transport";
 import {
+    filterMerchantLogo,
     parseCheckout,
     parseCheckoutEntry,
     parseCheckoutInput,
@@ -73,9 +74,10 @@ export function paymentRequiredResponse(
 ): Response {
     const checkout = parseCheckout(entry);
     const s = parsePaymentSession(value, new URL(checkout.sessionUrl).origin);
-    if (s.returnUrl !== undefined) {
+    if (s.returnUrl !== undefined || s.merchant.logoUrl !== undefined) {
         const { token } = parseCheckoutEntry(checkout.checkoutUrl);
         assertReturnUrlNoSecret(s.returnUrl, token);
+        filterMerchantLogo(s.merchant, [token]);
     }
     if (s.expiresAt !== checkout.expiresAt || s.status === "succeeded" || s.status === "failed")
         return invalid();
