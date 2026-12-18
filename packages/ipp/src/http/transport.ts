@@ -62,8 +62,10 @@ export async function sendIpp(
             return invalid();
         const value = await readIppResponse(response);
         if (!response.ok) {
-            const e = object(value, ["ippVersion", "type", "error"]);
-            const details = object(e.error, ["code", "message", "retryable"]);
+            const e = object(value, ["ippVersion", "type", "error"], { unknownFields: "discard" });
+            const details = object(e.error, ["code", "message", "retryable"], {
+                unknownFields: "discard",
+            });
             if (
                 e.ippVersion !== 1 ||
                 e.type !== "error" ||

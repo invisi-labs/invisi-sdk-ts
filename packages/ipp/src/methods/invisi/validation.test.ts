@@ -1,6 +1,17 @@
 import { expect, it } from "vitest";
-import { parsePaymentRequest } from "../../index";
-import { origin, request } from "../../testing/fixtures";
+import { parsePaymentRequest, parsePaymentSession } from "../../index";
+import {
+    address,
+    creditFields,
+    hash,
+    initialPaymentReceipt as initialPayment,
+    origin,
+    receipt,
+    request,
+    session,
+    terms,
+} from "../../testing/fixtures";
+import { invisiValidation } from "./validation";
 
 it.each(["01", "1e6", "1.0", "-1", "0", (1n << 128n).toString()])(
     "rejects invalid payment amount %s",
@@ -12,18 +23,8 @@ it.each(["01", "1e6", "1.0", "-1", "0", (1n << 128n).toString()])(
     }
 );
 
-import { invisiValidation } from "./validation";
-import { address, hash, receipt } from "../../testing/fixtures";
 it("validates canonical positive uint128 Credit receipt and credential grant IDs", () => {
-    const value = {
-        ...receipt(),
-        creditId: "grant",
-        creditStatus: "active",
-        owner: address,
-        grantId: ((1n << 128n) - 1n).toString(),
-        verificationBlock: { number: "38000000", hash, timestamp: "2026-11-17T08:03:00Z" },
-        expiresAt: "2027-11-17T08:00:00Z",
-    };
+    const value = { ...receipt(), ...creditFields };
     expect(() => invisiValidation.receipt(value, "credit")).not.toThrow();
     const proof = {
         type: "credit_created",
@@ -39,7 +40,40 @@ it("validates canonical positive uint128 Credit receipt and credential grant IDs
             invisiValidation.credential({ mode: "credit", proof: { ...proof, grantId } })
         ).toThrow();
     }
-    expect(() =>
-        invisiValidation.receipt({ ...value, revocationShard: "1", revocationSlot: 0 }, "credit")
-    ).toThrow();
+    for (const legacy of [{ revocationShard: "1" }, { revocationSlot: 0 }])
+        expect(() => invisiValidation.receipt({ ...value, ...legacy }, "credit")).toThrow();
+});
+
+it.each(Object.entries({ ...creditFields, initialPayment }))(
+    "rejects %s on payment receipts even when null",
+    (key, value) => {
+        for (const field of [value, null])
+            expect(() =>
+                invisiValidation.receipt({ ...receipt(), [key]: field }, "payment")
+            ).toThrow();
+    }
+);
+
+it("discards credit receipt extensions but rejects an initial payment recipient", () => {
+    const s = session("credit");
+    const expected = { ...receipt(), ...creditFields, initialPayment };
+    const settled = {
+        ...s,
+        options: [{ ...s.options[0], credit: { ...terms, initialPayment: { amount: "5" } } }],
+        status: "succeeded",
+        activeRequestId: "req_test",
+        links: { ...s.links, request: { href: `${origin}/read`, method: "GET" } },
+        evidenceStatus: "confirmed",
+    };
+    const extended = {
+        ...expected,
+        extra: true,
+        verificationBlock: { ...expected.verificationBlock, extra: 1 },
+        initialPayment: { ...initialPayment, extra: "ignored" },
+    };
+    expect(parsePaymentSession({ ...settled, receipt: extended }, origin).receipt).toStrictEqual(
+        expected
+    );
+    const invalid = { ...expected, initialPayment: { ...initialPayment, recipient: address } };
+    expect(() => parsePaymentSession({ ...settled, receipt: invalid }, origin)).toThrow();
 });

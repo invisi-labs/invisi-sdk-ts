@@ -1,7 +1,14 @@
 import { expect, it } from "vitest";
 import { prepareInvisiRequest } from "./prepare";
 import { parsePaymentRequest } from "../../index";
-import { address, hash, origin, protocolAddress, request } from "../../testing/fixtures";
+import {
+    address,
+    hash,
+    origin,
+    protocolAddress,
+    request,
+    withExtensions,
+} from "../../testing/fixtures";
 import { NoteOutput } from "@invisi-labs/sdk/note";
 const now = () => Date.parse("2026-11-17T08:03:00Z");
 const protocol = { context: { chainId: 8453n, protocolAddress: protocolAddress as `0x${string}` } };
@@ -14,9 +21,7 @@ it("converts an IPP payment into an actual identity output and prepares without 
             return "prepared";
         },
     };
-    expect(
-        await prepareInvisiRequest(parsePaymentRequest(request(), origin), target, { now })
-    ).toBe("prepared");
+    expect(await prepareInvisiRequest(withExtensions(request()), target, { now })).toBe("prepared");
     expect(calls).toHaveLength(1);
     const args = calls[0] as { outputs: NoteOutput[]; tokenAddress: string; deadline: bigint };
     expect(args.tokenAddress).toBe(address);
@@ -34,9 +39,9 @@ it("converts credit creation terms and passes the exact original shared key", as
             return "credit";
         },
     };
-    expect(
-        await prepareInvisiRequest(parsePaymentRequest(request("credit"), origin), target, { now })
-    ).toBe("credit");
+    expect(await prepareInvisiRequest(withExtensions(request("credit")), target, { now })).toBe(
+        "credit"
+    );
     expect(input).toMatchObject({
         creditSharedKey: BigInt(hash),
         availableCredit: 1000000000n,
@@ -85,7 +90,7 @@ it("prepares initial payment to the frozen spender with the gross amount, withou
     r.credit.initialPayment = { amount: "5" };
     const target = { protocol, prepareCreateCredit: async (options: unknown) => options };
     expect(
-        await prepareInvisiRequest(r, target, {
+        await prepareInvisiRequest(withExtensions(r), target, {
             now,
             initialPaymentFee: { recipient: address, amount: 1n },
         })

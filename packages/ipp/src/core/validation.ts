@@ -14,10 +14,25 @@ import {
     status,
     bearer,
     assertNoSecret,
+    type ObjectValue,
+    type UnknownFieldPolicy,
 } from "./values";
 import type { Checkout, CheckoutInput, Credential, Option, PaymentSession, Request } from "./types";
 
-function options(value: unknown, selectedMode: "payment" | "credit"): void {
+function cloneResponse(value: unknown): ObjectValue {
+    const raw = record(value);
+    try {
+        return structuredClone(raw);
+    } catch {
+        return invalid();
+    }
+}
+
+function options(
+    value: unknown,
+    selectedMode: "payment" | "credit",
+    unknownFields: UnknownFieldPolicy
+): void {
     if (!Array.isArray(value) || value.length === 0 || value.length > 100) return invalid();
     const ids = new Set<string>();
     for (const candidate of value) {
@@ -25,7 +40,7 @@ function options(value: unknown, selectedMode: "payment" | "credit"): void {
         const id = text(option.id);
         if (ids.has(id)) return invalid();
         ids.add(id);
-        methodValidation(option.method).option(option, selectedMode);
+        methodValidation(option.method).option(option, selectedMode, unknownFields);
     }
 }
 function receipt(value: unknown, selectedMode: "payment" | "credit", options: Option[]): void {
@@ -43,7 +58,7 @@ function receipt(value: unknown, selectedMode: "payment" | "credit", options: Op
 
 export function parsePaymentSession(value: unknown, origin?: string): PaymentSession {
     const s = object(
-        value,
+        cloneResponse(value),
         [
             "ippVersion",
             "type",
@@ -61,18 +76,18 @@ export function parsePaymentSession(value: unknown, origin?: string): PaymentSes
             "evidenceStatus",
             "exceptionSummary",
         ],
-        ["description", "returnUrl"]
+        { optional: ["description", "returnUrl"], unknownFields: "discard" }
     );
     header(s, "payment_session");
     mode(s.mode);
     text(s.sessionId);
     status(s, true);
-    text(object(s.merchant, ["name"]).name);
+    text(object(s.merchant, ["name"], { unknownFields: "discard" }).name);
     if (s.description !== null && s.description !== undefined) text(s.description);
     if (s.returnUrl !== undefined) returnUrl(s.returnUrl);
-    options(s.options, s.mode);
+    options(s.options, s.mode, "discard");
     if (timestamp(s.expiresAt) <= timestamp(s.createdAt)) return invalid();
-    const links = object(s.links, ["confirm", "request"]);
+    const links = object(s.links, ["confirm", "request"], { unknownFields: "discard" });
     link(links.confirm, "POST", origin);
     if (s.activeRequestId === null) {
         if (links.request !== null || !["open", "failed"].includes(s.status as string))
@@ -91,19 +106,20 @@ export function parsePaymentSession(value: unknown, origin?: string): PaymentSes
         )
             return invalid();
     } else if (s.receipt !== null || s.evidenceStatus !== null) return invalid();
-    const e = object(s.exceptionSummary, ["count", "unresolvedCount"]);
+    const e = object(s.exceptionSummary, ["count", "unresolvedCount"], {
+        unknownFields: "discard",
+    });
     number(e.count, Number.MAX_SAFE_INTEGER);
     if (number(e.unresolvedCount, Number.MAX_SAFE_INTEGER) > (e.count as number)) return invalid();
-    const session = structuredClone(s);
-    if (session.description === null) delete session.description;
-    return session as unknown as PaymentSession;
+    if (s.description === null) delete s.description;
+    return s as unknown as PaymentSession;
 }
 
 export function parsePaymentRequest(value: unknown, origin?: string): Request {
-    const candidate = record(value);
+    const candidate = cloneResponse(value);
     const validator = methodValidation(candidate.method);
     const raw = object(
-        value,
+        candidate,
         [
             "ippVersion",
             "type",
@@ -118,16 +134,20 @@ export function parsePaymentRequest(value: unknown, origin?: string): Request {
             "links",
             "failureReason",
         ],
-        validator.requestFields
+        { optional: validator.requestFields, forbidden: ["action"], unknownFields: "discard" }
     );
     mode(raw.mode);
     header(raw, raw.mode === "payment" ? "payment_request" : "credit_request");
     for (const k of ["sessionId", "requestId", "optionId"]) text(raw[k]);
     status(raw);
     if (timestamp(raw.expiresAt) <= timestamp(raw.createdAt)) return invalid();
-    link(object(raw.links, ["credentials"]).credentials, "POST", origin);
+    const links = object(raw.links, ["credentials"], {
+        forbidden: ["authorizeInitialPayment"],
+        unknownFields: "discard",
+    });
+    link(links.credentials, "POST", origin);
     validator.request(raw);
-    return structuredClone(raw) as unknown as Request;
+    return raw as unknown as Request;
 }
 
 export function assertRequestMatchesSession(request: Request, session: PaymentSession): void {
@@ -171,24 +191,26 @@ export function parseCheckoutEntry(value: string): { sessionUrl: string; token: 
 }
 
 export function parseCheckout(value: unknown): Checkout {
-    const c = object(value, ["ippVersion", "type", "sessionUrl", "checkoutUrl", "expiresAt"]);
+    const c = object(
+        cloneResponse(value),
+        ["ippVersion", "type", "sessionUrl", "checkoutUrl", "expiresAt"],
+        { unknownFields: "discard" }
+    );
     header(c, "checkout");
     apiUrl(c.sessionUrl);
     timestamp(c.expiresAt);
     const entry = parseCheckoutEntry(text(c.checkoutUrl));
     if (entry.sessionUrl !== c.sessionUrl) return invalid();
-    return structuredClone(c) as unknown as Checkout;
+    return c as unknown as Checkout;
 }
 
 export function parseCheckoutInput(value: unknown, now?: number): CheckoutInput {
-    const c = object(
-        value,
-        ["ippVersion", "mode", "options", "expiresAt"],
-        ["description", "returnUrl"]
-    );
+    const c = object(value, ["ippVersion", "mode", "options", "expiresAt"], {
+        optional: ["description", "returnUrl"],
+    });
     if (c.ippVersion !== 1) return invalid();
     mode(c.mode);
-    options(c.options, c.mode);
+    options(c.options, c.mode, "reject");
     if (c.description !== undefined) text(c.description);
     if (c.returnUrl !== undefined) returnUrl(c.returnUrl);
     const expires = timestamp(c.expiresAt);

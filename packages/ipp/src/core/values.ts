@@ -1,6 +1,7 @@
 import { invalid } from "./errors";
 
 export type ObjectValue = Record<string, unknown>;
+export type UnknownFieldPolicy = "reject" | "discard";
 export function record(value: unknown): ObjectValue {
     if (typeof value !== "object" || value === null || Array.isArray(value)) return invalid();
     return value as ObjectValue;
@@ -9,14 +10,27 @@ export function record(value: unknown): ObjectValue {
 export function object(
     value: unknown,
     required: readonly string[],
-    optional: readonly string[] = []
+    {
+        optional = [],
+        forbidden = [],
+        unknownFields = "reject",
+    }: {
+        optional?: readonly string[];
+        forbidden?: readonly string[];
+        unknownFields?: UnknownFieldPolicy;
+    } = {}
 ): ObjectValue {
     const obj = record(value);
     if (
         required.some((key) => !Object.hasOwn(obj, key)) ||
-        Object.keys(obj).some((key) => !required.includes(key) && !optional.includes(key))
+        forbidden.some((key) => Object.hasOwn(obj, key))
     )
         return invalid();
+    for (const key of Object.keys(obj)) {
+        if (required.includes(key) || optional.includes(key)) continue;
+        if (unknownFields === "reject") return invalid();
+        delete obj[key];
+    }
     return obj;
 }
 
@@ -123,7 +137,7 @@ export function returnUrl(value: unknown): void {
 }
 
 export function link(value: unknown, method: "GET" | "POST", origin?: string): void {
-    const l = object(value, ["href", "method"]);
+    const l = object(value, ["href", "method"], { unknownFields: "discard" });
     if (l.method !== method) return invalid();
     apiUrl(l.href, origin);
 }

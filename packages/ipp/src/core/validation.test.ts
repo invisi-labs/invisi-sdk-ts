@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
 import * as ipp from "../index";
-import { checkout, origin, receipt, request, session, sessionUrl } from "../testing/fixtures";
+import {
+    checkout,
+    hash,
+    origin,
+    receipt,
+    request,
+    session,
+    sessionUrl,
+    terms,
+    withExtensions,
+} from "../testing/fixtures";
 
 it("validates both modes and keeps the independently timed Request intact", () => {
     for (const mode of ["payment", "credit"] as const) {
@@ -38,12 +48,83 @@ it("accepts the latest flattened receipt and expired abnormal sessions", () => {
     ).toThrow();
     expect(() => ipp.parsePaymentSession({ ...s, receipt: null }, origin)).toThrow();
 });
-it("does not mutate caller messages and rejects extra business fields", () => {
+it("returns independent responses without modifying caller messages", () => {
     const input = session();
     const parsed = ipp.parsePaymentSession(input, origin);
     parsed.merchant.name = "Another store";
     expect(input.merchant.name).toBe("Example Store");
-    expect(() => ipp.parsePaymentRequest({ ...request(), requestHash: "extra" }, origin)).toThrow();
+    const raw = { ...request(), requestHash: "extra" };
+    expect(ipp.parsePaymentRequest(raw, origin)).toStrictEqual(request());
+    expect(raw.requestHash).toBe("extra");
+});
+
+it.each(["payment", "credit"] as const)("discards nested %s response extensions", (mode) => {
+    const s = session(mode);
+    const r = request(mode);
+    if (r.mode === "credit") {
+        r.credit.initialPayment = { amount: "5" };
+        Object.assign(s.options[0]!, { credit: { ...terms, initialPayment: { amount: "5" } } });
+    }
+    const parsedSession = ipp.parsePaymentSession(withExtensions(s), origin);
+    const parsedRequest = ipp.parsePaymentRequest(withExtensions(r), origin);
+    expect(parsedSession).toStrictEqual(s);
+    expect(parsedRequest).toStrictEqual(r);
+    expect(ipp.assertRequestMatchesSession(parsedRequest, parsedSession)).toBeUndefined();
+    expect(JSON.stringify([parsedSession, parsedRequest])).not.toContain('"extra"');
+});
+
+it("keeps exact field names, version checks and session normalization", () => {
+    expect(ipp.parseCheckout(withExtensions(checkout()))).toStrictEqual(checkout());
+    const s = session();
+    const parsed = ipp.parsePaymentSession({ ...s, description: null, returnurl: "ignored" });
+    expect(parsed).not.toHaveProperty("description");
+    expect(parsed).not.toHaveProperty("returnUrl");
+    expect(parsed).not.toHaveProperty("returnurl");
+    const { sessionId, ...missing } = s;
+    expect(() => ipp.parsePaymentSession({ ...missing, sessionid: sessionId })).toThrow();
+    expect(() => ipp.parsePaymentSession({ ...s, ippVersion: 2, extra: true })).toThrow();
+    expect(() => ipp.parsePaymentRequest({ ...request(), extra: () => 1 })).toThrow(ipp.IppError);
+});
+
+it("rejects conflicting option and request fields even when null", () => {
+    for (const mode of ["payment", "credit"] as const) {
+        const s = session(mode);
+        const option = { ...s.options[0], [mode === "payment" ? "credit" : "amount"]: null };
+        expect(() => ipp.parsePaymentSession({ ...s, options: [option] })).toThrow();
+        const r = { ...request(mode), [mode === "payment" ? "credit" : "payment"]: null };
+        expect(() => ipp.parsePaymentRequest(r)).toThrow();
+    }
+});
+
+it("keeps checkout inputs and credential proofs strict at every level", () => {
+    const credit = { ...terms, initialPayment: { amount: "5" } };
+    const { mode, options, expiresAt } = session("credit");
+    const option = { ...options[0]!, credit };
+    const input = { ippVersion: 1, mode, options: [option], expiresAt };
+    expect(ipp.parseCheckoutInput(input)).toStrictEqual(input);
+    expect(() => ipp.parseCheckoutInput({ ...input, extra: null })).toThrow();
+    for (const changed of [
+        { ...option, extra: null },
+        { ...option, asset: { ...option.asset, extra: null } },
+        { ...option, credit: { ...credit, extra: null } },
+        { ...option, credit: { ...credit, initialPayment: { amount: "5", extra: null } } },
+    ])
+        expect(() => ipp.parseCheckoutInput({ ...input, options: [changed] })).toThrow();
+
+    const { method, sessionId, requestId } = request();
+    const proof = { type: "note", transactionHash: hash, commitment: hash };
+    const c = {
+        ippVersion: 1,
+        type: "credential",
+        mode: "payment",
+        method,
+        sessionId,
+        requestId,
+        proof,
+    };
+    expect(ipp.parseCredential(c)).toStrictEqual(c);
+    expect(() => ipp.parseCredential({ ...c, extra: null })).toThrow();
+    expect(() => ipp.parseCredential({ ...c, proof: { ...proof, extra: null } })).toThrow();
 });
 describe("merchant return URLs", () => {
     const { mode, options, expiresAt } = session();

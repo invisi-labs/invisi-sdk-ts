@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { IppClient, paymentRequiredResponse } from "../index";
-import { checkout, session, sessionUrl, token } from "../testing/fixtures";
+import { checkout, session, sessionUrl, token, withExtensions } from "../testing/fixtures";
 it("continues a merchant 402 through the same neutral session entry without an implicit payment", async () => {
     let calls = 0;
     const response = paymentRequiredResponse(session(), checkout());
@@ -23,21 +23,29 @@ it("rejects conflicting 402 entry links", async () => {
     response.headers.append("Link", `<https://evil.example/read>; rel="ipp-session"`);
     await expect(IppClient.fromPaymentRequired(response)).rejects.toThrow();
 });
-it("keeps the same merchant return URL between the 402 and authenticated reads", async () => {
+it("ignores changing extensions but freezes the merchant return URL across 402 and reads", async () => {
     const returnUrl = "http://merchant.example/orders/1";
     const prepared = { ...session(), returnUrl };
-    let current = prepared;
-    const response = paymentRequiredResponse(prepared, checkout());
-    expect(await response.clone().json()).toEqual(prepared);
+    const generated = paymentRequiredResponse(prepared, checkout());
+    expect(await generated.json()).toEqual(prepared);
+    const response = new Response(JSON.stringify(withExtensions(prepared)), {
+        status: 402,
+        headers: generated.headers,
+    });
+    const reads = [
+        withExtensions(prepared, 2),
+        prepared,
+        { ...prepared, returnUrl: "merchant-app://orders/1" },
+    ];
     const client = await IppClient.fromPaymentRequired(response, {
         fetch: async () =>
-            new Response(JSON.stringify(current), {
+            new Response(JSON.stringify(reads.shift()), {
                 headers: { "content-type": "application/json" },
             }),
     });
-    expect((await client.readSession()).returnUrl).toBe(returnUrl);
-    current = { ...current, returnUrl: "merchant-app://orders/1" };
-    await expect(client.readSession()).rejects.toThrow();
+    await expect(client.readSession()).resolves.toStrictEqual(prepared);
+    await expect(client.readSession()).resolves.toStrictEqual(prepared);
+    await expect(client.readSession()).rejects.toMatchObject({ code: "invalid_message" });
 });
 it.each([token, `%45${token.slice(1)}`])(
     "rejects the session bearer in a return URL in raw or percent-encoded form %#",

@@ -245,13 +245,11 @@ export class IppClient {
             signal,
             [202]
         );
-        const ack = object(result.value, [
-            "ippVersion",
-            "type",
-            "sessionId",
-            "requestId",
-            "status",
-        ]);
+        const ack = object(
+            result.value,
+            ["ippVersion", "type", "sessionId", "requestId", "status"],
+            { unknownFields: "discard" }
+        );
         if (
             ack.ippVersion !== 1 ||
             ack.type !== "credential_acknowledgement" ||

@@ -1,6 +1,15 @@
 import { ReceivingAddress } from "@invisi-labs/primitives/address";
 import { invalid } from "../../core/errors";
-import { object, text, integer, number, timestamp, hex, type ObjectValue } from "../../core/values";
+import {
+    object,
+    text,
+    integer,
+    number,
+    timestamp,
+    hex,
+    type ObjectValue,
+    type UnknownFieldPolicy,
+} from "../../core/values";
 import type { Mode } from "../../core/types";
 import type { CreditTerms, Option, Request, PaymentReceipt, CreditReceipt } from "./types";
 
@@ -27,7 +36,11 @@ function spender(value: unknown): void {
     }
 }
 
-function creditTerms(value: ObjectValue, extra: string[] = []): void {
+function creditTerms(
+    value: ObjectValue,
+    unknownFields: UnknownFieldPolicy,
+    extra: string[] = []
+): void {
     const c = object(
         value,
         [
@@ -40,7 +53,7 @@ function creditTerms(value: ObjectValue, extra: string[] = []): void {
             "expiresAt",
             ...extra,
         ],
-        ["initialPayment"]
+        { optional: ["initialPayment"], unknownFields }
     );
     spender(c.spender);
     const amount = integer(c.availableCredit, 128);
@@ -49,50 +62,55 @@ function creditTerms(value: ObjectValue, extra: string[] = []): void {
     for (const k of ["singleLimit", "dailyLimit", "monthlyLimit"]) integer(c[k], 126);
     timestamp(c.expiresAt);
     if (c.initialPayment !== undefined) {
-        const d = object(c.initialPayment, ["amount"]);
+        const d = object(c.initialPayment, ["amount"], {
+            forbidden: ["recipient", "maxFeeAmount"],
+            unknownFields,
+        });
         integer(d.amount, 126, true);
     }
 }
 
-function option(value: ObjectValue, mode: Mode): void {
-    const o = object(value, [
-        "id",
-        "method",
-        "network",
-        "asset",
-        mode === "payment" ? "amount" : "credit",
-    ]);
+function option(value: ObjectValue, mode: Mode, unknownFields: UnknownFieldPolicy): void {
+    const o = object(
+        value,
+        ["id", "method", "network", "asset", mode === "payment" ? "amount" : "credit"],
+        {
+            forbidden: [mode === "payment" ? "credit" : "amount"],
+            unknownFields,
+        }
+    );
     if (o.method !== "invisi") return invalid();
     network(o.network);
-    const a = object(o.asset, ["address", "symbol", "decimals"]);
+    const a = object(o.asset, ["address", "symbol", "decimals"], { unknownFields });
     hex(a.address, 20, true);
     text(a.symbol);
     number(a.decimals, 255);
     if (mode === "payment") integer(o.amount, 128, true);
-    else creditTerms(o.credit as ObjectValue);
+    else creditTerms(o.credit as ObjectValue, unknownFields);
 }
 
 function request(raw: ObjectValue): void {
     if (raw.mode === "payment") {
-        if (raw.credit !== undefined) return invalid();
-        const p = object(raw.payment, [
-            "network",
-            "protocolAddress",
-            "tokenAddress",
-            "amount",
-            "recipient",
-        ]);
+        if (Object.hasOwn(raw, "credit")) return invalid();
+        const p = object(
+            raw.payment,
+            ["network", "protocolAddress", "tokenAddress", "amount", "recipient"],
+            { unknownFields: "discard" }
+        );
         network(p.network);
         hex(p.protocolAddress, 20, true);
         hex(p.tokenAddress, 20, true);
         integer(p.amount, 128, true);
-        const r = object(p.recipient, ["type", "identity"]);
+        const r = object(p.recipient, ["type", "identity"], {
+            forbidden: ["nonce"],
+            unknownFields: "discard",
+        });
         if (r.type !== "identity") return invalid();
         field(r.identity);
     } else {
-        if (raw.payment !== undefined) return invalid();
+        if (Object.hasOwn(raw, "payment")) return invalid();
         const c = raw.credit as ObjectValue;
-        creditTerms(c, [
+        creditTerms(c, "discard", [
             "operation",
             "network",
             "protocolAddress",
@@ -110,6 +128,14 @@ function request(raw: ObjectValue): void {
 
 function receipt(value: unknown, mode: Mode): void {
     const credit = mode === "credit";
+    const creditFields = [
+        "creditId",
+        "creditStatus",
+        "owner",
+        "grantId",
+        "verificationBlock",
+        "expiresAt",
+    ];
     const r = object(
         value,
         [
@@ -120,11 +146,18 @@ function receipt(value: unknown, mode: Mode): void {
             "blockNumber",
             "blockHash",
             "completedAt",
-            ...(credit
-                ? ["creditId", "creditStatus", "owner", "grantId", "verificationBlock", "expiresAt"]
-                : []),
+            ...(credit ? creditFields : []),
         ],
-        credit ? ["initialPayment"] : []
+        {
+            optional: credit ? ["initialPayment"] : [],
+            forbidden: [
+                "receiptId",
+                "revocationShard",
+                "revocationSlot",
+                ...(credit ? [] : [...creditFields, "initialPayment"]),
+            ],
+            unknownFields: "discard",
+        }
     );
     network(r.network);
     hex(r.protocolAddress, 20, true);
@@ -141,13 +174,11 @@ function receipt(value: unknown, mode: Mode): void {
         )
             return invalid();
         if (r.initialPayment !== undefined) {
-            const d = object(r.initialPayment, [
-                "noteCommitment",
-                "grossAmount",
-                "netAmount",
-                "feeAmount",
-                "feeRecipient",
-            ]);
+            const d = object(
+                r.initialPayment,
+                ["noteCommitment", "grossAmount", "netAmount", "feeAmount", "feeRecipient"],
+                { forbidden: ["recipient"], unknownFields: "discard" }
+            );
             if (field(d.noteCommitment) === r.commitment) return invalid();
             const fee = integer(d.feeAmount, 126);
             if (
@@ -159,7 +190,9 @@ function receipt(value: unknown, mode: Mode): void {
         hex(r.owner, 20, true);
         integer(r.grantId, 128, true);
         timestamp(r.expiresAt);
-        const b = object(r.verificationBlock, ["number", "hash", "timestamp"]);
+        const b = object(r.verificationBlock, ["number", "hash", "timestamp"], {
+            unknownFields: "discard",
+        });
         integer(b.number, 64);
         hex(b.hash, 32, true);
         timestamp(b.timestamp);
@@ -184,11 +217,9 @@ function match(request: Request, option: Option): void {
 }
 
 function credential(c: ObjectValue): void {
-    const p = object(
-        c.proof,
-        ["type", "transactionHash", "commitment"],
-        c.mode === "credit" ? ["owner", "grantId"] : []
-    );
+    const p = object(c.proof, ["type", "transactionHash", "commitment"], {
+        optional: c.mode === "credit" ? ["owner", "grantId"] : [],
+    });
     if (p.type !== (c.mode === "payment" ? "note" : "credit_created")) return invalid();
     hex(p.transactionHash, 32, true);
     field(p.commitment);

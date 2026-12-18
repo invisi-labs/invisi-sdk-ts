@@ -16,6 +16,28 @@ export const terms = {
     monthlyLimit: "300000000",
     expiresAt: "2027-11-17T08:00:00Z",
 };
+export const creditFields = {
+    creditId: "grant",
+    creditStatus: "active",
+    owner: address,
+    grantId: ((1n << 128n) - 1n).toString(),
+    verificationBlock: { number: "38000000", hash, timestamp: "2026-11-17T08:03:00Z" },
+    expiresAt: terms.expiresAt,
+};
+export const initialPaymentReceipt = {
+    noteCommitment: `0x${"02".repeat(32)}`,
+    grossAmount: "6",
+    netAmount: "5",
+    feeAmount: "1",
+    feeRecipient: address,
+};
+export function withExtensions(value: unknown, revision = 1): unknown {
+    return JSON.parse(JSON.stringify(value), (_, item) =>
+        item && typeof item === "object" && !Array.isArray(item)
+            ? Object.freeze({ ...item, extra: { revision } })
+            : item
+    );
+}
 export function session(mode: "payment" | "credit" = "payment") {
     return {
         ippVersion: 1,

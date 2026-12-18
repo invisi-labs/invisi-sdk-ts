@@ -1,14 +1,25 @@
 import { expect, it, vi } from "vitest";
-import { IppClient, IppError, parsePaymentSession } from "../index";
+import {
+    IppClient,
+    IppError,
+    parsePaymentRequest,
+    parsePaymentSession,
+    type Credential,
+    type Mode,
+} from "../index";
 import {
     checkout,
+    creditFields,
     hash,
+    initialPaymentReceipt,
     origin,
     receipt,
     request,
     session,
     sessionUrl,
+    terms,
     token,
+    withExtensions,
 } from "../testing/fixtures";
 
 const json = (value: unknown, status = 200, headers: Record<string, string> = {}) =>
@@ -69,24 +80,121 @@ it("rejects cross-origin Location and unsafe links before sending credentials", 
     await expect(client.confirm("base_usdc", "same-key")).rejects.toBeInstanceOf(IppError);
     expect(h.calls).toHaveLength(2);
 });
-it("does not replace a frozen Request or another session when reading recovery state", async () => {
-    const r = request();
-    const h = transport([
-        json(session()),
-        json(r, 201, { Location: `${origin}/read` }),
-        json({
-            ...r,
-            payment: {
-                ...r.payment,
-                recipient: { type: "identity", identity: `0x${"02".repeat(32)}` },
+const flows = [
+    { mode: "payment", initial: false },
+    { mode: "credit", initial: false },
+    { mode: "credit", initial: true },
+] as const;
+
+function buyerMessages(mode: Mode, initial: boolean) {
+    const open = session(mode);
+    const r = request(mode);
+    if (r.mode === "credit" && initial) {
+        const initialPayment = { amount: initialPaymentReceipt.netAmount };
+        r.credit.initialPayment = initialPayment;
+        Object.assign(open.options[0]!, { credit: { ...terms, initialPayment } });
+    }
+    return { open, r };
+}
+
+it.each(flows)(
+    "ignores changing extensions throughout $mode (initial payment: $initial)",
+    async ({ mode, initial }) => {
+        const { open, r } = buyerMessages(mode, initial);
+        const location = `${origin}/from-confirm`;
+        const link = { href: `${origin}/from-session`, method: "GET" };
+        const active = {
+            ...open,
+            status: r.status,
+            activeRequestId: r.requestId,
+            links: { ...open.links, request: link },
+        };
+        const confirmed = {
+            ...active,
+            status: "succeeded",
+            evidenceStatus: "confirmed",
+            receipt: {
+                ...receipt(),
+                ...(mode === "credit" && creditFields),
+                ...(initial && { initialPayment: initialPaymentReceipt }),
             },
-        }),
-    ]);
-    const client = new IppClient({ sessionUrl, token, fetch: h.fetcher });
-    await client.readSession();
-    await client.confirm("base_usdc", "one");
-    await expect(client.readRequest()).rejects.toThrow();
-});
+        };
+        const binding = { ippVersion: 1, sessionId: r.sessionId, requestId: r.requestId } as const;
+        const credential: Credential = {
+            ...binding,
+            type: "credential",
+            method: r.method,
+            mode,
+            proof: {
+                type: mode === "payment" ? "note" : "credit_created",
+                transactionHash: hash,
+                commitment: hash,
+                ...(mode === "credit" && {
+                    owner: creditFields.owner,
+                    grantId: creditFields.grantId,
+                }),
+            },
+        };
+        const ack = { ...binding, type: "credential_acknowledgement", status: "accepted" };
+        const h = transport([
+            json(open),
+            json(withExtensions(r), 201, { Location: location }),
+            json(withExtensions(r, 2)),
+            json(withExtensions(active)),
+            json(r),
+            json(withExtensions(ack), 202),
+            json(withExtensions({ ...active, status: "processing" }, 2)),
+            json(withExtensions({ ...confirmed, evidenceStatus: "provisional" }, 3)),
+            json(confirmed),
+        ]);
+        const client = IppClient.fromCheckout(withExtensions(checkout()), { fetch: h.fetcher });
+        expect(await client.readSession()).toStrictEqual(open);
+        expect(await client.confirm(r.optionId, "one")).toStrictEqual(r);
+        expect(await client.readRequest()).toStrictEqual(r);
+        expect(await client.readSession()).toStrictEqual(active);
+        expect(await client.readRequest()).toStrictEqual(r);
+        expect(await client.submitCredential(credential)).toStrictEqual(ack);
+        expect(await client.waitForResult({ intervalMs: 1, timeoutMs: 1000 })).toStrictEqual(
+            confirmed
+        );
+        expect(h.calls.map(({ url, init }) => [init.method, url])).toEqual([
+            ["GET", sessionUrl],
+            ["POST", open.links.confirm.href],
+            ["GET", location],
+            ["GET", sessionUrl],
+            ["GET", link.href],
+            ["POST", r.links.credentials.href],
+            ["GET", sessionUrl],
+            ["GET", sessionUrl],
+            ["GET", sessionUrl],
+        ]);
+        expect(JSON.parse(h.calls[1]!.init.body as string)).toStrictEqual({ optionId: r.optionId });
+        expect(JSON.parse(h.calls[5]!.init.body as string)).toStrictEqual(credential);
+    }
+);
+
+it.each(flows)(
+    "rejects changed $mode terms despite extensions (initial payment: $initial)",
+    async ({ mode, initial }) => {
+        const { open, r } = buyerMessages(mode, initial);
+        const changed = structuredClone(r);
+        if (changed.mode === "payment") changed.payment.recipient.identity = `0x${"02".repeat(32)}`;
+        else if (changed.credit.initialPayment) changed.credit.initialPayment.amount = "6";
+        else changed.credit.singleLimit = "1";
+        const updated = withExtensions(changed, 2);
+        expect(parsePaymentRequest(updated, origin)).toStrictEqual(changed);
+        const h = transport([
+            json(open),
+            json(withExtensions(r), 201, { Location: `${origin}/read` }),
+            json(updated),
+            json(r),
+        ]);
+        const client = new IppClient({ sessionUrl, token, fetch: h.fetcher });
+        await client.confirm(r.optionId, "one");
+        await expect(client.readRequest()).rejects.toMatchObject({ code: "invalid_message" });
+        expect(await client.readRequest()).toStrictEqual(r);
+    }
+);
 it("polls only the original session URL and never confirms or submits a payment", async () => {
     const s = {
         ...session(),
@@ -103,30 +211,41 @@ it("polls only the original session URL and never confirms or submits a payment"
     );
     expect(h.calls.every((c) => c.url === sessionUrl && c.init.method === "GET")).toBe(true);
 });
-it("queries expired failures without losing anomalous receipt facts or proposing another payment", async () => {
+it("retries extended 429 and 503 errors by GET and preserves the final failure details", async () => {
     const failed = {
         ...session(),
         status: "failed",
         failureReason: "expired",
         exceptionSummary: { count: 1, unresolvedCount: 1 },
     };
-    const h = transport([json(failed)]);
-    expect(
-        (await new IppClient({ sessionUrl, token, fetch: h.fetcher }).waitForResult())
-            .exceptionSummary.count
-    ).toBe(1);
-    expect(h.calls).toHaveLength(1);
+    const busy = {
+        ippVersion: 1,
+        type: "error",
+        error: { code: "busy", message: "Try again", retryable: true },
+    };
+    const h = transport([
+        json(withExtensions(busy), 429, { "Retry-After": "0" }),
+        json(withExtensions(busy, 2), 503, { "Retry-After": "0" }),
+        json(withExtensions(failed)),
+    ]);
+    const client = new IppClient({ sessionUrl, token, fetch: h.fetcher });
+    expect(await client.waitForResult({ intervalMs: 2000, timeoutMs: 1000 })).toStrictEqual(failed);
+    expect(h.calls).toHaveLength(3);
+    expect(h.calls.every(({ url, init }) => url === sessionUrl && init.method === "GET")).toBe(
+        true
+    );
 });
 it("handles server errors without exposing server text, tokens or private request bodies", async () => {
+    const body = {
+        ippVersion: 1,
+        type: "error",
+        extra: token,
+        error: { code: "unauthorized", message: token, retryable: false, extra: token },
+    };
     const h = transport([
-        json(
-            {
-                ippVersion: 1,
-                type: "error",
-                error: { code: "unauthorized", message: token, retryable: false },
-            },
-            401
-        ),
+        json(body, 401),
+        json({ ...body, error: { ...body.error, code: "busy", retryable: true } }, 503),
+        json({ ...body, error: { ...body.error, retryable: "false" } }, 401),
     ]);
     const client = new IppClient({ sessionUrl, token, fetch: h.fetcher });
     try {
@@ -134,10 +253,16 @@ it("handles server errors without exposing server text, tokens or private reques
         throw Error("Expected failure");
     } catch (error) {
         expect(error).toBeInstanceOf(IppError);
-        expect((error as IppError).status).toBe(401);
+        expect(error).toMatchObject({ code: "unauthorized", status: 401, retryable: false });
         expect(String(error)).not.toContain(token);
         expect(JSON.stringify(error)).not.toContain(token);
     }
+    await expect(client.readSession()).rejects.toMatchObject({
+        code: "busy",
+        status: 503,
+        retryable: true,
+    });
+    await expect(client.readSession()).rejects.toMatchObject({ code: "invalid_message" });
 });
 it("requires explicit bounded waiting and supports abort", async () => {
     const controller = new AbortController();
@@ -149,24 +274,23 @@ it("requires explicit bounded waiting and supports abort", async () => {
     await expect(client.waitForResult({ timeoutMs: 0 })).rejects.toThrow();
 });
 it("submits optional hints with the correct request binding but never calls settle", async () => {
+    const ack = {
+        ippVersion: 1,
+        type: "credential_acknowledgement",
+        sessionId: "ses_test",
+        requestId: "req_test",
+        status: "accepted",
+    };
     const h = transport([
         json(session()),
         json(request(), 201, { Location: `${origin}/read` }),
-        json(
-            {
-                ippVersion: 1,
-                type: "credential_acknowledgement",
-                sessionId: "ses_test",
-                requestId: "req_test",
-                status: "accepted",
-            },
-            202
-        ),
+        json({ ...ack, extra: {} }, 202),
+        json({ ...ack, extra: {}, requestId: "wrong" }, 202),
     ]);
     const client = new IppClient({ sessionUrl, token, fetch: h.fetcher });
     await client.readSession();
     await client.confirm("base_usdc", "one");
-    await client.submitCredential({
+    const credential = {
         ippVersion: 1,
         type: "credential",
         mode: "payment",
@@ -174,8 +298,12 @@ it("submits optional hints with the correct request binding but never calls sett
         sessionId: "ses_test",
         requestId: "req_test",
         proof: { type: "note", transactionHash: hash, commitment: hash },
-    });
+    } as const;
+    await expect(client.submitCredential(credential)).resolves.toStrictEqual(ack);
     expect(h.calls[2]!.url).toBe(`${origin}/custom/hints`);
+    await expect(client.submitCredential(credential)).rejects.toMatchObject({
+        code: "invalid_message",
+    });
 });
 it("rejects request or session transitions that rewrite terminal success", async () => {
     const s = {
@@ -214,19 +342,7 @@ it("requires a valid receipt for provisional payment and credit evidence", () =>
         ...provisional,
         mode: "credit",
         options: session("credit").options,
-        receipt: {
-            ...receipt(),
-            creditId: hash,
-            creditStatus: "active",
-            owner: session().options[0]!.asset.address,
-            grantId: "1",
-            verificationBlock: {
-                number: "38000000",
-                hash,
-                timestamp: "2026-11-17T08:03:00Z",
-            },
-            expiresAt: "2027-11-17T08:00:00Z",
-        },
+        receipt: { ...receipt(), ...creditFields },
     };
     expect(parsePaymentSession({ ...credit, evidenceStatus: "confirmed" }, origin).mode).toBe(
         "credit"

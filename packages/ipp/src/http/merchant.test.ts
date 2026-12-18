@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { IppMerchantClient, createCheckoutUrl, paymentRequiredResponse } from "../index";
-import { checkout, origin, session, sessionUrl, token } from "../testing/fixtures";
+import { checkout, origin, session, sessionUrl, token, withExtensions } from "../testing/fixtures";
 it("creates a checkout at the configured merchant URL with explicit idempotency", async () => {
     let called = false;
     const expiresAt = "2035-01-01T00:00:00Z";
@@ -12,7 +12,7 @@ it("creates a checkout at the configured merchant URL with explicit idempotency"
         expect(new Headers(init?.headers).get("idempotency-key")).toBe("order-one");
         expect(init?.redirect).toBe("error");
         expect(JSON.parse(init?.body as string).returnUrl).toBe(returnUrl);
-        return new Response(JSON.stringify({ ...checkout(), expiresAt }), {
+        return new Response(JSON.stringify({ ...checkout(), expiresAt, extra: {} }), {
             status: 201,
             headers: { "content-type": "application/json" },
         });
@@ -22,24 +22,15 @@ it("creates a checkout at the configured merchant URL with explicit idempotency"
         token: "merchant_token",
         fetch: fetcher,
     });
-    expect(
-        (
-            await client.createCheckout(
-                {
-                    ippVersion: 1,
-                    mode: "payment",
-                    options: session().options,
-                    expiresAt,
-                    returnUrl,
-                },
-                "order-one"
-            )
-        ).expiresAt
-    ).toBe(expiresAt);
+    const created = await client.createCheckout(
+        { ippVersion: 1, mode: "payment", options: session().options, expiresAt, returnUrl },
+        "order-one"
+    );
+    expect(created).toStrictEqual({ ...checkout(), expiresAt });
     expect(called).toBe(true);
 });
 it("constructs a standard 402 without creating an order, broadcasting or redeeming", async () => {
-    const response = paymentRequiredResponse(session(), checkout());
+    const response = paymentRequiredResponse(withExtensions(session()), withExtensions(checkout()));
     expect(response.status).toBe(402);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(response.headers.get("link")).toContain(`rel="ipp-session"`);
