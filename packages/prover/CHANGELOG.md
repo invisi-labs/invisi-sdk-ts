@@ -1,5 +1,9 @@
 # @invisi-labs/prover
 
+## 1.3.13
+
+- Update the primitives and protocol dependencies to 1.3.13. Proving interfaces and resource pins are unchanged.
+
 ## 1.3.11
 
 - Align exact sibling dependencies with the fixed SDK 1.3.11 release group. Proving interfaces and authenticated resource pins are unchanged.

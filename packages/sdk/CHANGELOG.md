@@ -1,5 +1,9 @@
 # @invisi-labs/sdk
 
+## 1.3.13
+
+- Update the primitives, protocol, prover and RPC dependencies to 1.3.13. The public SDK API is unchanged.
+
 ## 1.3.11
 
 - Align exact sibling dependencies with the fixed SDK 1.3.11 release group for IPP provisional-result support. Existing integration interfaces and protocol identities are unchanged.

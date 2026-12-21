@@ -1,5 +1,10 @@
 # @invisi-labs/ipp
 
+## 1.3.13
+
+- Ignore unknown fields in IPP responses while keeping input validation strict.
+- Expose the optional `merchant.logoUrl` on payment sessions. Omit invalid logo URLs without rejecting the session.
+
 ## 1.3.11
 
 - Accept provisional payment evidence for succeeded sessions with valid receipts. Keep polling until confirmed success or failure, while preserving immutable terminal session state and frozen receipts across refreshes.

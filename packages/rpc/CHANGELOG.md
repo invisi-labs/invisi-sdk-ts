@@ -1,5 +1,9 @@
 # @invisi-labs/rpc
 
+## 1.3.13
+
+- Update the primitives and protocol dependencies to 1.3.13. RPC methods and wire formats are unchanged.
+
 ## 1.3.11
 
 - Align exact sibling dependencies with the fixed SDK 1.3.11 release group for IPP provisional-result support. Existing integration interfaces and protocol identities are unchanged.

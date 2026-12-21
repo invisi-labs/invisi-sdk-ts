@@ -1,5 +1,9 @@
 # @invisi-labs/session
 
+## 1.3.13
+
+- Update the SDK, primitives, protocol and RPC dependencies to 1.3.13. Session behavior and storage formats are unchanged.
+
 ## 1.3.11
 
 - Align exact sibling dependencies with the fixed SDK 1.3.11 release group for IPP provisional-result support. Existing integration interfaces and protocol identities are unchanged.
