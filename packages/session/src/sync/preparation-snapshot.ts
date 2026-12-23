@@ -1,6 +1,6 @@
 import { computeCreditNullifier, computeNoteNullifier } from "@invisi-labs/primitives";
 import { getAddress } from "ethers";
-import type { CanonicalBlock, Membership } from "@invisi-labs/protocol";
+import type { CanonicalBlock, Membership, ProtocolDataProvider } from "@invisi-labs/protocol";
 import type { Hex } from "@invisi-labs/protocol/contracts";
 import {
     preparationDeployment,
@@ -20,11 +20,11 @@ export async function retainPreparationSnapshot(
     signal?: AbortSignal,
     capture?: PreparationCapture,
     publicCapture?: PreparationCapture,
-    beforeCommit?: () => Promise<void>
+    beforeCommit?: () => Promise<void>,
+    rpc: Pick<ProtocolDataProvider, "getMembership" | "getMemberships"> = options.protocolRpc!
 ) {
     const store = options.store!,
-        live = options.chainReader!,
-        rpc = options.protocolRpc!;
+        live = options.chainReader!;
     // History-only readers skip transaction prewarming. Detect the capability without selecting a nonce.
     if (typeof live.getFundingNonce !== "function") return;
     const state = await store.readSnapshot(scope);

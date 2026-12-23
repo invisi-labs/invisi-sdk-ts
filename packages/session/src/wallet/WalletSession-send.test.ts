@@ -12,12 +12,13 @@ async function setup() {
         wait: vi.fn(),
     } as unknown as TransactionResponse;
     const sendTransaction = vi.fn(async () => transaction);
+    const getNetwork = vi.fn(async () => ({ chainId: 31337n }));
     const signer = {
-        provider: { getNetwork: async () => ({ chainId: 31337n }) },
+        provider: { getNetwork },
         sendTransaction,
     } as unknown as Signer;
     const session = new WalletSession(sessionOptions({ ...h.options, signer }));
-    return { ...h, session, transaction, sendTransaction };
+    return { ...h, session, transaction, sendTransaction, getNetwork };
 }
 it("forwards a call and ethers fee options and returns the original transaction response", async () => {
     const h = await setup();
@@ -191,4 +192,104 @@ it("requires the host gas budget before exporting or mutating an operation", asy
     await expect(h.session.sendTransaction(ready)).rejects.toThrow(/gas limit.*caller/);
     expect(h.sendTransaction).not.toHaveBeenCalled();
     expect(await h.store.readSnapshot(h.scope)).toEqual(before);
+});
+
+async function readyManagedShield() {
+    const h = await setup();
+    const ready = await (
+        await h.session.prepareShield({
+            tokenAddress: h.context.tokenAddress,
+            outputs: [await testOutput(h, { to: h.bob.getAddress(), amount: 100n })],
+            funding: { payer: h.wallet.ownerAddress, amount: 100n, authorization: "caller" },
+        })
+    ).ready();
+    return { ...h, ready };
+}
+
+it("blocks a managed signer handoff if the wallet changes after the journal commit", async () => {
+    const h = await readyManagedShield();
+    const transaction = h.store.transaction.bind(h.store);
+    let interrupted = false;
+    h.store.transaction = async (scope, action) => {
+        const result = await transaction(scope, action);
+        if (
+            !interrupted &&
+            (await h.store.readSnapshot(scope)).operations[h.ready.id]!.status === "uncertain"
+        ) {
+            interrupted = true;
+            await transaction(scope, (draft) => {
+                draft.invalidated = "branch changed";
+            });
+        }
+        return result;
+    };
+    await expect(h.session.sendTransaction(h.ready, { gasLimit: 100000n })).rejects.toThrow(
+        /wallet changed/
+    );
+    expect(interrupted).toBe(true);
+    expect(h.sendTransaction).not.toHaveBeenCalled();
+    expect((await h.store.readSnapshot(h.scope)).operations[h.ready.id]?.status).toBe("reorged");
+});
+
+it("does not dispatch a second managed send after losing the signer response", async () => {
+    const h = await readyManagedShield();
+    h.sendTransaction.mockRejectedValueOnce(new Error("lost signer response"));
+    await expect(h.session.sendTransaction(h.ready, { gasLimit: 100000n })).rejects.toThrow(
+        /lost signer/
+    );
+    const recovered = await h.session.resume(h.ready.id);
+    expect(recovered.status).toBe("uncertain");
+    await expect(h.session.sendTransaction(recovered, { gasLimit: 100000n })).rejects.toThrow(
+        /reconcile/
+    );
+    expect(h.sendTransaction).toHaveBeenCalledOnce();
+});
+
+it.each(["provider", "revision"])(
+    "restores an undispatched managed call after a final %s failure",
+    async (cause) => {
+        const h = await readyManagedShield();
+        h.getNetwork
+            .mockResolvedValueOnce({ chainId: h.scope.chainId })
+            .mockImplementationOnce(async () => {
+                if (cause === "provider") throw Error("network unavailable");
+                await h.store.transaction(h.scope, (draft) => {
+                    draft.creditReplayRevision = 1;
+                });
+                return { chainId: h.scope.chainId };
+            });
+        await expect(h.session.sendTransaction(h.ready, { gasLimit: 100000n })).rejects.toThrow(
+            /wallet changed|network unavailable/
+        );
+        expect(h.sendTransaction).not.toHaveBeenCalled();
+        const state = await h.store.readSnapshot(h.scope);
+        expect(state.operations[h.ready.id]?.status).toBe("ready");
+        expect(
+            (state.operations[h.ready.id]?.payload as { externalized?: boolean }).externalized
+        ).toBeFalsy();
+        await h.session.sendTransaction(await h.session.resume(h.ready.id), { gasLimit: 100000n });
+        expect(h.sendTransaction).toHaveBeenCalledOnce();
+    }
+);
+
+it("keeps an undispatched operation on a conflicting branch for reconciliation", async () => {
+    const h = await readyManagedShield();
+    const original = h.store.transaction.bind(h.store);
+    const old = await h.reader.getBlock(12n);
+    h.store.transaction = async (scope, action) => {
+        const result = await original(scope, action);
+        if ((await h.store.readSnapshot(scope)).operations[h.ready.id]?.status === "uncertain")
+            h.reader.getBlock = async () => ({ ...old, hash: `0x${"99".repeat(32)}` });
+        return result;
+    };
+    await expect(h.session.sendTransaction(h.ready, { gasLimit: 100000n })).rejects.toThrow(
+        /branch changed/
+    );
+    expect(h.sendTransaction).not.toHaveBeenCalled();
+    const recovered = await h.session.resume(h.ready.id);
+    expect(recovered.status).toBe("reorged");
+    await expect(h.session.sendTransaction(recovered, { gasLimit: 100000n })).rejects.toThrow(
+        /reconcile/
+    );
+    expect(h.sendTransaction).not.toHaveBeenCalled();
 });

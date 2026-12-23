@@ -4,8 +4,13 @@ import { RecordWalletPersistence, type WalletRecordQuery } from "./record-wallet
 import { FIELD_MODULUS, normalizeCreditDeliveryState } from "@invisi-labs/primitives";
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils";
-import type { WalletScope, WalletState, WalletStore } from "./state";
-import { creditReservationKey } from "./state";
+import {
+    creditReservationKey,
+    isFrozenSubmission,
+    type WalletScope,
+    type WalletState,
+    type WalletStore,
+} from "./state";
 export function scopeKey(scope: WalletScope): string {
     if (
         typeof scope.namespace !== "string" ||
@@ -68,6 +73,20 @@ export function validateState(state: WalletState, scope: WalletScope, revision: 
         (!Number.isSafeInteger(state.publicHistoryGeneration) || state.publicHistoryGeneration < 1)
     )
         throw new Error("invalid public history generation");
+    if (state.compactHistory !== undefined && state.compactHistory !== true)
+        throw Error("invalid compact history marker");
+    for (const point of [
+        state.compactFinalized,
+        state.compactIndexedHead,
+        state.compactRebuildCheckpoint,
+    ])
+        if (
+            point !== undefined &&
+            (typeof point?.number !== "bigint" ||
+                point.number < 0n ||
+                !/^0x[0-9a-fA-F]{64}$/.test(point.hash))
+        )
+            throw Error("invalid compact wallet checkpoint");
     if (state.discoveryRanges) {
         if (!Array.isArray(state.discoveryRanges) || state.discoveryRanges.length > 4096)
             throw Error("invalid account scan coverage");
@@ -163,6 +182,7 @@ export function validateState(state: WalletState, scope: WalletScope, revision: 
                 !Object.values(state.credits).some(
                     (record) => creditReservationKey(record.commitment) === id
                 ) &&
+                !isFrozenSubmission(state.operations[operation]!) &&
                 !["submitted", "uncertain", "reorged"].includes(
                     state.operations[operation]!.status
                 ))
@@ -285,11 +305,15 @@ export class TransactionalWalletStore implements WalletStore {
         }
         throw new Error("wallet transaction contention limit exceeded");
     }
-    async restoreReorgedOperations(scope: WalletScope, fromBlock: bigint): Promise<void> {
+    async restoreReorgedOperations(
+        scope: WalletScope,
+        fromBlock: bigint,
+        generation?: number
+    ): Promise<void> {
         if (this.#rows) {
             const copied = { ...scope };
             await this.#writes.write(copied, () =>
-                this.#rows!.restoreReorgedOperations(copied, fromBlock)
+                this.#rows!.restoreReorgedOperations(copied, fromBlock, generation)
             );
         }
     }

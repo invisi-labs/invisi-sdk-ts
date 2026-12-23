@@ -12,7 +12,14 @@ import {
 import type { ChainReader } from "@invisi-labs/protocol";
 import type { Protocol } from "@invisi-labs/rpc";
 import type { DeliveryEventLog, DiscoveredCredit } from "@invisi-labs/sdk/session-support";
-import type { StoredCredit, WalletScope, WalletState, WalletStore } from "../storage/state";
+import { failDraft, localDraft } from "./reservations";
+import {
+    isFrozenSubmission,
+    type StoredCredit,
+    type WalletScope,
+    type WalletState,
+    type WalletStore,
+} from "../storage/state";
 
 export class CanonicalConflict extends Error {}
 
@@ -49,8 +56,20 @@ export abstract class InventoryProcessor {
         this.#options = { ...options, scope: Object.freeze({ ...options.scope }) };
     }
 
-    protected reorgOperations(state: WalletState): void {
+    protected reorgOperations(state: WalletState, retained = false): void {
         for (const operation of Object.values(state.operations)) {
+            if (retained) {
+                if (
+                    isFrozenSubmission(operation) ||
+                    ["confirmed", "failed", "expired"].includes(operation.status)
+                )
+                    continue;
+                const draft = localDraft(operation);
+                if (draft) {
+                    failDraft(state, operation, draft);
+                    continue;
+                }
+            }
             if (
                 ["failed", "expired"].includes(operation.status) &&
                 !(operation.payload as { externalized?: boolean } | undefined)?.externalized
@@ -70,6 +89,7 @@ export abstract class InventoryProcessor {
         const { store, scope } = this.#options;
         await store.transaction(scope, (state) => {
             state.invalidated = "Canonical history changed; rebuild inventory from canonical data";
+            if (state.compactHistory) return;
             for (const record of [...Object.values(state.notes), ...Object.values(state.credits)]) {
                 record.spent = "unknown";
             }

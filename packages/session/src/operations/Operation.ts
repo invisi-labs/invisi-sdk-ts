@@ -1,8 +1,15 @@
+import { publicRewinds } from "../public-history/store";
 import {
     broadcasterSubmissionRefusal,
     captureSubmissionAuthority,
     assertBroadcasterNotRefused,
 } from "@invisi-labs/sdk/session-support";
+import { releaseOperationInputs } from "../inventory/reservations";
+import {
+    checkSubmissionBranch,
+    submissionCheckpoint,
+    SubmissionBranchChanged,
+} from "./submission-branch";
 import { validateOperationSubmission } from "./submission-validation";
 import { readTransactionConfirmation, type TransactionConfirmation } from "@invisi-labs/protocol";
 import { bindBroadcasterOperation } from "@invisi-labs/sdk/session-support";
@@ -50,7 +57,7 @@ import {
     sameStatement,
     statement,
 } from "@invisi-labs/sdk/session-support";
-import type { OperationRecord, OperationStatus } from "../storage/state";
+import { walletRequiresResync, type OperationRecord, type OperationStatus } from "../storage/state";
 import { scopeKey } from "../storage/store";
 import { serializeRecord } from "../storage/codec";
 import { confirmOperation, reconcileOperation } from "./operation-confirmation";
@@ -117,7 +124,7 @@ export class Operation {
     static async prepare(runtime: OperationRuntime, plan: OperationPlan): Promise<Operation> {
         const saved: SavedOperation = { plan: structuredClone(plan), generation: 0 };
         await runtime.store.transaction(runtime.scope, (state) => {
-            check(!state.invalidated, "wallet state requires canonical resync");
+            check(!walletRequiresResync(state), "wallet state requires canonical resync");
             check(!state.operations[plan.id], "operation already exists");
             const facts = inputFacts(plan);
             for (const input of facts) {
@@ -287,7 +294,7 @@ export class Operation {
 
     private async signingCurrent(): Promise<void> {
         const state = await this.#runtime.store.readSnapshot(this.#runtime.scope);
-        check(!state.invalidated, "wallet requires canonical resync");
+        check(!walletRequiresResync(state), "wallet requires canonical resync");
         this.current(state.operations[this.id]);
     }
 
@@ -568,10 +575,12 @@ export class Operation {
             "recursive operations must be exported as aggregate members"
         );
         if (!this.#saved.plan.submissionValidation) await this.validateExport(options.signal);
+        await this.signingCurrent();
         const result = await this.#runtime.store.transaction(this.#runtime.scope, (state) => {
             options.signal?.throwIfAborted();
             const record = state.operations[this.id];
             const saved = this.current(record);
+            check(!walletRequiresResync(state), "wallet requires canonical resync");
             check(record!.status === "ready" && saved.call, "operation is not ready");
             assertBroadcasterNotRefused(saved.broadcasterRefusal);
             saved.externalized = true;
@@ -613,20 +622,14 @@ export class Operation {
         const { validateBroadcastEnvelope, validatePreparedBroadcast, validateRetainedProvenance } =
             await import("@invisi-labs/sdk/session-support");
         const { store, scope } = this.#runtime;
-        const entry = await store.transaction(scope, (state) => {
-            const saved = this.current(state.operations[this.id]);
-            if (
-                !saved.broadcasterAttempted &&
-                !saved.broadcasterSubmissionId &&
-                !saved.broadcasterCancelled
-            )
-                check(!state.invalidated, "wallet requires canonical resync");
-            return {
-                saved: structuredClone(saved),
-                historyGeneration: state.publicHistoryGeneration,
-            };
+        // Reads through WalletSession also apply the public-history fence.
+        // A transaction alone only checks the private journal.
+        const durable = await store.transaction(scope, (state) => {
+            const record = state.operations[this.id];
+            const saved = this.current(record);
+            check(record!.status === "ready", "operation is not ready");
+            return structuredClone(saved);
         });
-        const durable = entry.saved;
         check(this.status === "ready", "operation is not ready");
         assertBroadcasterNotRefused(durable.broadcasterRefusal);
         validateBroadcastEnvelope(durable, client);
@@ -638,15 +641,23 @@ export class Operation {
                 this.#saved.broadcasterBinding = structuredClone(durable.broadcasterBinding);
             return client.status(durable.broadcasterSubmissionId);
         }
+        const entry = await store.readSnapshot(scope);
+        this.current(entry.operations[this.id]);
+        check(entry.operations[this.id]!.status === "ready", "operation is not ready");
+        check(!walletRequiresResync(entry), "wallet requires canonical resync");
         const sidecarsHash = retainedSidecarsHash(durable);
         if (durable.broadcasterAttempted && sidecarsHash && !durable.broadcasterSidecarsHash)
             await validateRetainedProvenance(durable);
         if (durable.broadcasterSidecarsHash && durable.broadcasterSidecarsHash !== sidecarsHash)
             throw Error("Frozen broadcaster Source sidecars changed");
-        const authority = durable.broadcasterAttempted
-            ? undefined
-            : captureSubmissionAuthority(this.#runtime, durable.plan.context.chainId, client);
-        if (authority) {
+        const checkpoint =
+            entry.operations[this.id]!.submissionCheckpoint ??
+            submissionCheckpoint(this.#runtime, entry, durable);
+        const authority =
+            !durable.broadcasterAttempted || checkpoint
+                ? captureSubmissionAuthority(this.#runtime, durable.plan.context.chainId, client)
+                : undefined;
+        if (!durable.broadcasterAttempted) {
             await client.submissionRequirements(durable.broadcasterQuote!);
             await validatePreparedBroadcast(durable, client, this.#runtime);
             await validateOperationSubmission(
@@ -668,28 +679,32 @@ export class Operation {
             const record = state.operations[this.id];
             const current = this.current(record);
             assertBroadcasterNotRefused(current.broadcasterRefusal);
-            if (authority) {
+            if (!durable.broadcasterAttempted) {
                 check(
                     JSON.stringify(current.provenance) === JSON.stringify(durable.provenance),
                     "Prepared Provenance changed during submission"
                 );
-                check(
-                    !state.invalidated && state.publicHistoryGeneration === entry.historyGeneration,
-                    "wallet requires canonical resync"
-                );
-                check(
-                    !current.broadcasterAttempted &&
-                        !current.broadcasterCancelled &&
-                        !current.broadcasterSubmissionId,
-                    "broadcaster submission changed; recover the operation"
-                );
             }
+            check(
+                state.revision === entry.revision &&
+                    !walletRequiresResync(state) &&
+                    state.publicHistoryGeneration === entry.publicHistoryGeneration,
+                "wallet requires canonical resync"
+            );
+            check(
+                current.broadcasterAttempted === durable.broadcasterAttempted &&
+                    current.broadcasterAttemptToken === durable.broadcasterAttemptToken &&
+                    !current.broadcasterCancelled &&
+                    !current.broadcasterSubmissionId,
+                "broadcaster submission changed; recover the operation"
+            );
             const first =
                 !current.broadcasterAttempted &&
                 !current.externalized &&
                 !record!.transactionHash &&
                 !current.broadcasterSubmissionId;
             check(record!.status === "ready", "operation is not ready");
+            if (checkpoint) record!.submissionCheckpoint ??= { ...checkpoint };
             current.broadcasterRequest ??= exportBroadcasterSubmission(current);
             if (sidecarsHash) current.broadcasterSidecarsHash ??= sidecarsHash;
             validateBroadcastEnvelope(current, client);
@@ -702,22 +717,28 @@ export class Operation {
             current.externalized = true;
             current.broadcasterAttempted = true;
             current.broadcasterAttemptToken = crypto.randomUUID();
-            return { saved: structuredClone(current), first };
+            return { saved: structuredClone(current), first, revision: state.revision + 1 };
         });
         const { saved } = attempt;
-        if (authority) {
+        // Replaying a lost acknowledgement skips fresh business validation,
+        // but still requires a current branch, attempt token and input locks.
+        {
             const walletWrites = store.observeWrites?.(scope);
+            const history = this.#runtime.options.publicHistory;
+            let rewinds: ReturnType<NonNullable<typeof store.observeWrites>> | undefined;
             try {
+                if (history)
+                    rewinds = publicRewinds(history.options.store).observeWrites(history.scope);
                 if (saved.provenance?.sidecars.length) await client.prepareSubmissionEncoding();
                 // A captured event epoch also covers the awaited wallet read. Without
                 // one, the real chain identity must be the last asynchronous sample.
-                if (authority.observedNetwork) await authority.validate();
+                if (authority?.observedNetwork) await authority.validate();
                 const state = await store.readSnapshot(scope);
-                if (!authority.observedNetwork) await authority.validate();
                 const record = state.operations[this.id];
                 const current = this.current(record);
                 check(
-                    !state.invalidated && state.publicHistoryGeneration === entry.historyGeneration,
+                    !walletRequiresResync(state) &&
+                        state.publicHistoryGeneration === entry.publicHistoryGeneration,
                     "wallet requires canonical resync"
                 );
                 check(
@@ -732,10 +753,29 @@ export class Operation {
                     record!.inputs.every((key) => state.reservations[key] === this.id),
                     "wallet input reservation changed"
                 );
+                check(state.revision === attempt.revision, "wallet changed during submission");
+                try {
+                    await checkSubmissionBranch(this.#runtime, state, record!, current);
+                } catch (error) {
+                    if (error instanceof SubmissionBranchChanged)
+                        await store.transaction(scope, (draft) => {
+                            const active = draft.operations[this.id];
+                            if (
+                                active?.status === "ready" &&
+                                (active.payload as SavedOperation)?.broadcasterAttemptToken ===
+                                    saved.broadcasterAttemptToken
+                            )
+                                active.status = "reorged";
+                        });
+                    throw error;
+                }
+                if (authority && !authority.observedNetwork) await authority.validate();
                 check(this.#runtime.store === store, "wallet store changed");
-                authority.assertCurrent();
+                authority?.assertCurrent();
+                rewinds?.assertCurrent();
                 walletWrites?.assertCurrent();
             } finally {
+                rewinds?.close();
                 walletWrites?.close();
             }
         }
@@ -754,7 +794,7 @@ export class Operation {
                 const restored = await this.#runtime.store.transaction(
                     this.#runtime.scope,
                     (state) => {
-                        check(!state.invalidated, "wallet requires canonical resync");
+                        check(!walletRequiresResync(state), "wallet requires canonical resync");
                         const record = state.operations[this.id];
                         const current = this.current(record);
                         check(
@@ -793,7 +833,9 @@ export class Operation {
     }
 
     async exportAggregateMember(): Promise<OperationAggregateMember> {
+        await this.signingCurrent();
         return this.#runtime.store.transaction(this.#runtime.scope, (state) => {
+            check(!walletRequiresResync(state), "wallet requires canonical resync");
             const record = state.operations[this.id];
             const saved = this.current(record);
             const plan = saved.plan;
@@ -830,7 +872,7 @@ export class Operation {
         client: import("@invisi-labs/sdk").BroadcasterClient
     ): Promise<import("@invisi-labs/sdk").BroadcasterStatus> {
         const snapshot = await this.#runtime.store.readSnapshot(this.#runtime.scope);
-        check(!snapshot.invalidated, "wallet requires canonical resync");
+        check(!walletRequiresResync(snapshot), "wallet requires canonical resync");
         const record = snapshot.operations[this.id];
         check(record, "Operation is unavailable");
         const retained = record.payload as SavedOperation;
@@ -890,7 +932,7 @@ export class Operation {
 
     async abandon(): Promise<Operation> {
         const saved = await this.#runtime.store.transaction(this.#runtime.scope, (state) => {
-            check(!state.invalidated, "wallet requires canonical resync");
+            check(!walletRequiresResync(state), "wallet requires canonical resync");
             const record = state.operations[this.id];
             const current = this.current(record);
             check(
@@ -901,11 +943,7 @@ export class Operation {
                 !["confirmed", "reorged"].includes(record!.status),
                 "operation requires chain reconciliation"
             );
-            for (const id of record!.inputs) {
-                if (state.reservations[id] === this.id) {
-                    delete state.reservations[id];
-                }
-            }
+            releaseOperationInputs(state, record!);
             record!.status = "failed";
             delete current.broadcasterRefusal;
             current.generation++;
@@ -918,7 +956,7 @@ export class Operation {
     async trackTransaction(transactionHash: string): Promise<Operation> {
         check(/^0x[a-fA-F0-9]{64}$/.test(transactionHash), "invalid transaction hash");
         const saved = await this.#runtime.store.transaction(this.#runtime.scope, (state) => {
-            check(!state.invalidated, "wallet requires canonical resync");
+            check(!walletRequiresResync(state), "wallet requires canonical resync");
             const record = state.operations[this.id];
             const current = this.current(record);
             check(
@@ -964,7 +1002,7 @@ export class Operation {
         const state = await this.#runtime.store.readSnapshot(this.#runtime.scope);
         const record = state.operations[this.id];
         this.current(record);
-        check(!state.invalidated, "wallet requires canonical resync");
+        check(!walletRequiresResync(state), "wallet requires canonical resync");
         const hash = options.transactionHash ?? record!.transactionHash;
         let outcome: { status: OperationStatus; saved: SavedOperation } | undefined;
         if (hash) {

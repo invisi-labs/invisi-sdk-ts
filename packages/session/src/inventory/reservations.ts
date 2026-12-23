@@ -1,5 +1,60 @@
-import type { WalletScope, WalletStore } from "../storage/state";
-import { creditReservationKey } from "../storage/state";
+import type { SavedOperation } from "@invisi-labs/sdk/session-support";
+import {
+    walletRequiresResync,
+    creditReservationKey,
+    type OperationRecord,
+    type WalletScope,
+    type WalletState,
+    type WalletStore,
+} from "../storage/state";
+
+/** More than one externalized operation may become uncertain on a fork.
+ * A reservation has one visible owner, but it must outlive every claimant. */
+export function releaseOperationInputs(state: WalletState, operation: OperationRecord) {
+    for (const id of operation.inputs) {
+        if (state.reservations[id] !== operation.id) continue;
+        const replacement = Object.values(state.operations).find(
+            (other) =>
+                other.id !== operation.id &&
+                other.inputs.includes(id) &&
+                ["submitted", "uncertain", "reorged"].includes(other.status)
+        );
+        if (replacement) state.reservations[id] = replacement.id;
+        else delete state.reservations[id];
+    }
+}
+
+export function localDraft(operation: OperationRecord) {
+    const saved = operation.payload as SavedOperation | undefined;
+    if (
+        operation.status === "prepared" &&
+        !operation.transactionHash &&
+        !operation.confirmedAt &&
+        saved?.plan?.version === 1 &&
+        saved.plan.id === operation.id &&
+        Number.isSafeInteger(saved.generation) &&
+        saved.generation >= 0 &&
+        saved.generation < Number.MAX_SAFE_INTEGER &&
+        !saved.claim &&
+        !saved.externalized &&
+        !saved.call &&
+        !saved.proof &&
+        !saved.broadcasterSubmissionId &&
+        !saved.broadcasterAttempted &&
+        !saved.broadcasterAttemptToken &&
+        !saved.broadcasterRequest
+    )
+        return saved;
+    return undefined;
+}
+
+export function failDraft(state: WalletState, operation: OperationRecord, saved: SavedOperation) {
+    operation.status = "failed";
+    delete saved.broadcasterRefusal;
+    saved.generation++;
+    releaseOperationInputs(state, operation);
+}
+
 export function reserveInputs(
     store: WalletStore,
     scope: WalletScope,
@@ -10,7 +65,7 @@ export function reserveInputs(
         throw new Error("invalid operation/input identifiers");
     const copied = [...inputs];
     return store.transaction(scope, (state) => {
-        if (state.invalidated) throw new Error("wallet state requires canonical resync");
+        if (walletRequiresResync(state)) throw new Error("wallet state requires canonical resync");
         if (state.operations[operationId]) throw new Error("operation already exists");
         const ids = copied.map((id) =>
             state.credits[id] ? creditReservationKey(state.credits[id]!.commitment) : id
@@ -52,8 +107,7 @@ export function releaseInputs(
             ["submitted", "uncertain", "reorged"].includes(operation.status)
         )
             throw new Error("submitted or uncertain inputs require chain reconciliation");
-        for (const id of operation.inputs)
-            if (state.reservations[id] === operationId) delete state.reservations[id];
+        releaseOperationInputs(state, operation);
         operation.status = "failed";
     });
 }

@@ -14,6 +14,12 @@ import { fixture } from "../../../../test-support/operation-fixture";
 import { sessionOptions } from "../../../../test-support/session-options";
 import { backend } from "../../../sdk/src/transactions/execution/ExplicitTransaction-fixtures";
 import { WalletSession } from "../wallet/WalletSession";
+import { MemoryWalletStore } from "../index";
+import { MemoryPublicHistoryStore } from "../storage/memory";
+import { PublicHistory } from "../public-history/history";
+import { reconcileCompactWallet } from "../public-history/rewind";
+import { creditReservationKey } from "../storage/state";
+import { reserveInputs } from "../inventory/reservations";
 const iface = new Interface(invisiCoreAbi);
 afterEach(() => {
     vi.restoreAllMocks();
@@ -89,6 +95,104 @@ async function creditFixture(
         ),
     };
 }
+it.each([false, true])(
+    "checks archived Credit payments above discovery when replacing a public cache (fork %s)",
+    async (fork) => {
+        const h = await creditFixture();
+        const store = new MemoryWalletStore({ recentRecords: 0 });
+        const key = h.commitment + ":owner";
+        const input = creditReservationKey(h.commitment);
+        const credit = (await h.store.readSnapshot(h.scope)).credits[key]!;
+        const stable = await h.reader.getBlock(12n);
+        const receipt = { number: 15n, hash: `0x${"15".repeat(32)}` as const };
+        await store.transaction(h.scope, (state) => {
+            state.compactHistory = true;
+            state.publicHistoryGeneration = 1;
+            state.discoveryThrough = state.compactFinalized = state.compactIndexedHead = stable;
+            state.observedThrough = receipt;
+            state.credits[key] = { ...credit, spent: "spent", checkedThrough: receipt };
+            state.operations.paid = {
+                id: "paid",
+                inputs: [input],
+                status: "confirmed",
+                confirmedAt: receipt,
+                transactionHash: `0x${"33".repeat(32)}`,
+                payload: { externalized: true },
+            };
+        });
+        expect((await store.readSnapshot(h.scope)).operations.paid).toBeUndefined();
+        expect((await store.readRecords(h.scope, { kind: "operations" })).items).toMatchObject([
+            { id: "paid", archived: true },
+        ]);
+        h.reader.getBlock = async (number) => {
+            if (number === stable.number) return stable;
+            expect(number).toBe(receipt.number);
+            return {
+                ...stable,
+                ...receipt,
+                hash: fork ? `0x${"25".repeat(32)}` : receipt.hash,
+                parentHash: `0x${"14".repeat(32)}`,
+                timestamp: stable.timestamp + 3n,
+            };
+        };
+        const provider = { ...h.membership, scanEvents: vi.fn() };
+        const history = new PublicHistory({
+            store: new MemoryPublicHistoryStore(),
+            protocol: h.protocol,
+            reader: h.reader,
+            protocolRpc: provider,
+            source: "compact",
+        });
+        await reconcileCompactWallet(history, store, h.scope);
+        const current = await store.readSnapshot(h.scope);
+        expect(current.discoveryThrough?.number).toBe(12n);
+        const rows = await store.readRecords(h.scope, { kind: "operations" });
+        expect(rows.items).toMatchObject([
+            { id: "paid", archived: !fork, value: { status: fork ? "reorged" : "confirmed" } },
+        ]);
+        expect(current.reservations[input]).toBe(fork ? "paid" : undefined);
+        if (fork) {
+            // The new chain has not consumed the Credit yet. The old payment still claims it.
+            await store.transaction(h.scope, (s) => {
+                s.credits[key]!.spent = "unspent";
+            });
+            await expect(reserveInputs(store, h.scope, "another", [key])).rejects.toThrow(
+                /unavailable/
+            );
+        }
+    }
+);
+
+it.each([false, true])(
+    "keeps the other outstanding Credit claim after a spent observation (visible claimant %s)",
+    async (visible) => {
+        const h = await creditFixture();
+        const prepared = await h.ownerSession.prepareUpdateCredit({
+            tokenAddress: h.context.tokenAddress,
+            credit: h.commitment,
+            decreaseAvailableCredit: 25n,
+        });
+        const ready = await (await authorizeOperation(prepared)).prove();
+        await ready.exportTransaction();
+        const input = creditReservationKey(h.commitment);
+        await h.store.transaction(h.scope, (state) => {
+            state.operations.prior = {
+                id: "prior",
+                status: "reorged",
+                inputs: [input],
+                payload: { externalized: true },
+            };
+            if (!visible) state.reservations[input] = "prior";
+        });
+        h.reader.isSpent = async (_, words) => words.map(() => true);
+        const result = await ready.reconcile();
+        expect(result.status).toBe("failed");
+        const state = await h.store.readSnapshot(h.scope);
+        expect(state.credits[h.commitment + ":owner"]?.spent).toBe("spent");
+        expect(state.reservations[input]).toBe("prior");
+    }
+);
+
 it("creates unfunded authority without reserving ordinary Notes", async () => {
     const h = await creditFixture(),
         operation = await h.ownerSession.prepareCreateCredit({

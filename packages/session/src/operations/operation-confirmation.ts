@@ -1,3 +1,5 @@
+import { canonicalHistoryChanged } from "../public-history/rewind";
+import { releaseOperationInputs } from "../inventory/reservations";
 import { noteOwnerAddress } from "@invisi-labs/sdk/session-support";
 import type { Hex } from "@invisi-labs/protocol/contracts";
 import { readProtocolLogs } from "@invisi-labs/sdk/session-support";
@@ -12,7 +14,13 @@ import {
     operationExpired,
     verifyMembership,
 } from "@invisi-labs/sdk/session-support";
-import type { OperationStatus, StoredCredit, StoredNote, WalletState } from "../storage/state";
+import {
+    walletRequiresResync,
+    type OperationStatus,
+    type StoredCredit,
+    type StoredNote,
+    type WalletState,
+} from "../storage/state";
 import { mergeReceiptRecords, mergeSpentObservation } from "../sync/receipts";
 import type { OperationRuntime, SavedOperation } from "./operation-types";
 
@@ -34,7 +42,12 @@ async function barrier(
     for (const point of checkpoints) {
         if (point && (await runtime.reader.getBlock(point.number)).hash !== point.hash) {
             await runtime.store.transaction(runtime.scope, (draft) => {
-                draft.invalidated = "Canonical operation checkpoint changed; full resync required";
+                check(
+                    draft.revision === state.revision,
+                    "wallet changed during operation checkpoint check"
+                );
+                draft.invalidated = canonicalHistoryChanged;
+                if (draft.compactHistory) return;
                 for (const record of [
                     ...Object.values(draft.notes),
                     ...Object.values(draft.credits),
@@ -56,13 +69,13 @@ async function barrier(
                     }
                 }
             });
-            throw new Error("canonical operation checkpoint changed; full resync required");
+            throw new Error("canonical operation checkpoint changed; synchronize again");
         }
     }
 }
 
 function current(state: WalletState, id: string, generation: number) {
-    check(!state.invalidated, "wallet requires canonical resync");
+    check(!walletRequiresResync(state), "wallet requires canonical resync");
     const record = state.operations[id];
     const saved = record?.payload as SavedOperation;
     check(record && saved.generation === generation && !saved.claim, "stale operation recovery");
@@ -307,10 +320,8 @@ export async function confirmOperation(
                     }
                 }
             }
-            if (draft.reservations[fact.reservationKey] === id) {
-                delete draft.reservations[fact.reservationKey];
-            }
         }
+        releaseOperationInputs(draft, record);
         observe(draft, spentBlock);
         record.status = "confirmed";
         record.confirmedAt = { number: spentBlock.number, hash: spentBlock.hash };
@@ -386,10 +397,8 @@ export async function reconcileOperation(
                         }
                     }
                 }
-                if (draft.reservations[fact.reservationKey] === id) {
-                    delete draft.reservations[fact.reservationKey];
-                }
             });
+            releaseOperationInputs(draft, active);
             observe(draft, block);
         } else if (next.externalized || active.status === "reorged") {
             active.status = "uncertain";

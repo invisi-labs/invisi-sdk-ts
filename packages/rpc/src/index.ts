@@ -21,3 +21,16 @@ export type {
     TrustedNoteMembership,
     TrustedNoteLookup,
 } from "./validation/note-confirmation";
+
+export { MAX_EVENT_BLOCKS } from "./queries/events";
+export type {
+    EventBlock,
+    EventChange,
+    EventCoverage,
+    EventFragmentBlock,
+    EventTransaction,
+    EventsInterval,
+    EventsPage,
+    EventsRange,
+    EventsRequest,
+} from "./queries/events";

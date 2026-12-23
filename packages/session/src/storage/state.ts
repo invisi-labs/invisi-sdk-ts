@@ -28,7 +28,21 @@ export interface OperationRecord {
     deadline?: bigint;
     transactionHash?: Hex;
     confirmedAt?: Checkpoint;
+    /** Original branch for a frozen, possibly externalized request. */
+    submissionCheckpoint?: Checkpoint;
     payload?: unknown;
+}
+
+/** A rebuild may visit the page containing an already reserved input last. */
+export function isFrozenSubmission(operation: OperationRecord) {
+    const saved = operation.payload as
+        import("@invisi-labs/sdk/session-support").SavedOperation | undefined;
+    return (
+        operation.status === "ready" &&
+        saved?.externalized &&
+        saved.broadcasterAttempted &&
+        !!saved.broadcasterRequest
+    );
 }
 
 export interface WalletState {
@@ -52,6 +66,14 @@ export interface WalletState {
     creditReplayRevision?: number;
     invalidated?: string;
     publicHistoryGeneration?: number;
+    /** Compact candidate metadata is not an independent receipt audit. */
+    compactHistory?: true;
+    /** Last authenticated rollback floor for this account, independent of public cache lifetime. */
+    compactFinalized?: Checkpoint;
+    /** Verified event target, independent of both discovery coverage and the public cache. */
+    compactIndexedHead?: Checkpoint;
+    /** Pre-reset branch that still needs an online canonical check before sending. */
+    compactRebuildCheckpoint?: Checkpoint;
     unresolvedDeliveryCount?: number;
     archiveFenceGeneration?: number;
     /** Authentication ambiguity is retryable and never evidence of an empty account. */
@@ -65,7 +87,11 @@ export interface WalletStore {
     readonly persistent: boolean;
     /** Finite, synchronous observation of overlapping writes in this store's scope. */
     observeWrites?(scope: WalletScope): { assertCurrent(): void; close(): void };
-    restoreReorgedOperations?(scope: WalletScope, fromBlock: bigint): Promise<void>;
+    restoreReorgedOperations?(
+        scope: WalletScope,
+        fromBlock: bigint,
+        generation?: number
+    ): Promise<void>;
     readSummary?(scope: WalletScope): Promise<WalletState>;
     readRecords?(
         scope: WalletScope,
@@ -86,10 +112,15 @@ export interface BalanceSnapshot {
     invalidated: boolean;
 }
 
+export function walletRequiresResync(state: WalletState): boolean {
+    return !!state.invalidated || !!state.compactRebuildCheckpoint;
+}
+
 export function walletBalance(state: WalletState, tokenAddress: Hex): BalanceSnapshot {
     let confirmedKnown = 0n;
     let reserved = 0n;
-    let unknown = !!state.invalidated || Object.keys(state.unresolvedDeliveries ?? {}).length > 0;
+    const invalidated = walletRequiresResync(state);
+    let unknown = invalidated || Object.keys(state.unresolvedDeliveries ?? {}).length > 0;
     const records = Object.values(state.notes).filter(
         (r) => r.note.tokenAddress === BigInt(tokenAddress)
     );
@@ -124,11 +155,11 @@ export function walletBalance(state: WalletState, tokenAddress: Hex): BalanceSna
     return {
         tokenAddress,
         scope: { ...state.scope },
-        checkedThrough: state.invalidated ? null : checkedThrough ? { ...checkedThrough } : null,
+        checkedThrough: invalidated ? null : checkedThrough ? { ...checkedThrough } : null,
         confirmedKnown,
         reserved,
         availableKnown: unknown ? null : confirmedKnown - reserved,
-        invalidated: !!state.invalidated,
+        invalidated,
     };
 }
 

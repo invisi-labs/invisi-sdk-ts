@@ -1,4 +1,16 @@
 import {
+    CompactHistoryPendingError,
+    compactPages,
+    compactHeads,
+    compactObservation,
+    type CompactHeads,
+    compactTarget,
+    compactSpan,
+    historySource,
+    type HistorySource,
+} from "./compact";
+export type { HistorySource } from "./compact";
+import {
     createPreparationCapture,
     registerPreparationHistoryCapture,
 } from "../sync/preparation-capture";
@@ -43,7 +55,14 @@ export interface AcquiredHistoryPage {
     generation: number;
     page: PublicHistoryPage;
 }
+// A remaining compact cursor is transient, internal to the staged account scan.
+// It is never serialized or treated as a checkpoint.
+const continuations = new WeakMap<AcquiredHistoryPage, AsyncGenerator<PublicHistoryPage>>();
 export interface PublicSyncOptions {
+    /** Compact scans default to recent-first on resume and forward on explicit intervals. */
+    direction?: "forward" | "backward";
+    /** Pin an exact compact endpoint. Requires toBlock. */
+    blockHash?: CanonicalBlock["hash"];
     fromBlock?: bigint;
     toBlock?: bigint;
     pageSize?: number;
@@ -68,11 +87,15 @@ function subscribe<T>(task: Promise<T>, signal?: AbortSignal): Promise<T> {
         );
     });
 }
-export function historyScope(protocol: Protocol): PublicHistoryScope {
+export function historyScope(
+    protocol: Protocol,
+    source: HistorySource = "receipts"
+): PublicHistoryScope {
     return {
         ...protocol.context,
         runtimeCodeHash: protocol.deployment.protocol.runtimeCodeHash,
         deploymentBlock: protocol.deployment.protocol.fromBlock,
+        ...(source === "compact" ? { compact: true } : {}),
     };
 }
 interface Coordinator {
@@ -140,6 +163,7 @@ function observeHistoryPage(reader: ChainReader, headers: CanonicalBlock[], chai
 /** One coordinator is shared by all accounts using the same public store/deployment. */
 export class PublicHistory {
     readonly scope: PublicHistoryScope;
+    readonly source: HistorySource;
     readonly key: string;
     readonly #preparationCapture = createPreparationCapture();
     #coordinator: Coordinator;
@@ -149,10 +173,12 @@ export class PublicHistory {
             protocol: Protocol;
             reader: ChainReader;
             protocolRpc: ProtocolDataProvider;
+            source?: HistorySource;
         }
     ) {
         registerPreparationHistoryCapture(this, this.#preparationCapture);
-        this.scope = Object.freeze(historyScope(options.protocol));
+        this.source = historySource(options.reader, options.protocolRpc, options.source);
+        this.scope = Object.freeze(historyScope(options.protocol, this.source));
         this.key = publicScopeKey(this.scope);
         let scopes = coordinators.get(options.store);
         if (!scopes) {
@@ -175,13 +201,21 @@ export class PublicHistory {
             ? (progress: HistoryProgress) => options.onProgress!(progress)
             : undefined;
         if (listener) this.#coordinator.listeners.add(listener);
-        // A subscriber owns its wait, not the shared download's cancellation signal.
+        // Compact cursor streams belong to a single queued request. The next
+        // subscriber resumes from coverage already committed by earlier requests.
         const { signal: _signal, onProgress: _progress, ...range } = options;
-        const task = this.#coordinator.queue.then(() =>
-            range.fromBlock === undefined
+        const task = this.#coordinator.queue.then(() => {
+            if (this.source === "compact")
+                return this.synchronizeCompact({
+                    ...range,
+                    ...(_signal ? { signal: _signal } : {}),
+                });
+            if (range.blockHash !== undefined || range.direction !== undefined)
+                throw Error("Compact options require compact history");
+            return range.fromBlock === undefined
                 ? this.synchronizeResume(range)
-                : this.synchronizeRange(range)
-        );
+                : this.synchronizeRange(range);
+        });
         this.#coordinator.queue = task.catch(() => {});
         try {
             return await subscribe(task, options.signal);
@@ -202,6 +236,22 @@ export class PublicHistory {
         if (listener) this.#coordinator.listeners.add(listener);
         const { signal: _signal, onProgress: _progress, ...settings } = options;
         const task = this.#coordinator.queue.then(async () => {
+            if (this.source === "compact") {
+                const continuation = this.compactRange({
+                    ...settings,
+                    ...(_signal ? { signal: _signal } : {}),
+                    fromBlock: from,
+                    toBlock: to,
+                });
+                const first = await continuation.next();
+                if (first.done) throw new CompactHistoryPendingError();
+                const acquired = {
+                    page: first.value,
+                    generation: (await this.snapshot()).generation,
+                };
+                continuations.set(acquired, continuation);
+                return acquired;
+            }
             let acquired: AcquiredHistoryPage | undefined;
             await this.synchronizeRange(
                 { ...settings, fromBlock: from, toBlock: to },
@@ -241,8 +291,18 @@ export class PublicHistory {
     private async reconcile() {
         const { reader, store } = this.options,
             before = await this.snapshot();
+        // Always validate the old floor and public observations *before* accepting
+        // a newer finalized tag. The new finality may already be past a fork.
+        const stable = this.scope.compact ? before.verifiedFinalized : undefined;
+        if (stable) {
+            const header = await reader.getBlock(stable.number);
+            if (header.number !== stable.number || header.hash !== stable.hash)
+                throw Error("Compact finalized checkpoint conflict");
+        }
         const recorded = [
+            ...(this.scope.compact && before.indexedHead ? [before.indexedHead] : []),
             ...(before.through ? [before.through] : []),
+            ...(before.compactTip ? [before.compactTip] : []),
             ...(before.coverage ?? []).map((range) => range.block),
             ...before.pages
                 .filter((p, i) => before.pages[i + 1]?.fromBlock !== p.block.number + 1n)
@@ -255,7 +315,7 @@ export class PublicHistory {
         ];
         const batch = reader.getCanonicalBlocks;
         const width = batch ? 20 : 8;
-        let changed = false;
+        let mismatch: bigint | undefined;
         for (let offset = 0; offset < anchors.length; offset += width) {
             const group = anchors.slice(offset, offset + width);
             const numbers = group.map((anchor) => anchor.number);
@@ -267,12 +327,20 @@ export class PublicHistory {
                 numbers.some((number, i) => blocks[i]?.number !== number)
             )
                 throw Error("invalid canonical history headers");
-            if (group.some((anchor, i) => blocks[i]!.hash !== anchor.hash)) {
-                changed = true;
-                break;
-            }
+            for (const [i, anchor] of group.entries())
+                if (
+                    blocks[i]!.hash !== anchor.hash &&
+                    (mismatch === undefined || anchor.number < mismatch)
+                )
+                    mismatch = anchor.number;
+            if (!this.scope.compact && mismatch !== undefined) break;
         }
-        if (!changed) return before;
+        if (mismatch === undefined) return before;
+        if (stable && stable.number >= this.scope.deploymentBlock) {
+            if (stable.number >= mismatch)
+                throw Error("Compact history conflicts with finalized data");
+            return store.rewind(this.scope, stable.number, stable, before.revision);
+        }
         let ancestor = this.scope.deploymentBlock - 1n;
         let ancestorBlock: CanonicalBlock | undefined;
         outer: for (const reference of [...before.pages].reverse()) {
@@ -287,14 +355,22 @@ export class PublicHistory {
                 throw error;
             }
             for (const block of [...page.headers].reverse()) {
-                if ((await reader.getBlock(block.number)).hash === block.hash) {
+                if (
+                    (!this.scope.compact || block.number < mismatch) &&
+                    (await reader.getBlock(block.number)).hash === block.hash
+                ) {
                     ancestor = block.number;
                     ancestorBlock = block;
                     break outer;
                 }
             }
         }
-        return store.rewind(this.scope, ancestor, ancestorBlock);
+        return store.rewind(
+            this.scope,
+            ancestor,
+            ancestorBlock,
+            this.scope.compact ? before.revision : undefined
+        );
     }
     private async readAndObserveHead(): Promise<CanonicalBlock | null> {
         const { reader, protocolRpc, protocol } = this.options;
@@ -326,10 +402,342 @@ export class PublicHistory {
         const known = height > indexed.number ? await reader.getBlock(height) : indexed;
         await this.storeObservedHeads(indexed, known);
     }
-    private async storeObservedHeads(indexed: CanonicalBlock, known: CanonicalBlock) {
-        await this.options.store.noteHead(this.scope, indexed, known);
+    private async storeObservedHeads(
+        indexed: CanonicalBlock,
+        known: CanonicalBlock,
+        stable?: CanonicalBlock,
+        generation?: number,
+        revision?: number
+    ) {
+        await this.options.store.noteHead(this.scope, indexed, known, stable, generation, revision);
         if (this.#preparationCapture) this.#preparationCapture.anchor = structuredClone(known);
     }
+    private async synchronizeCompact(settings: PublicSyncOptions) {
+        let highest: CanonicalBlock | undefined;
+        for await (const page of this.compactRange(settings)) {
+            if (!highest || page.block.number > highest.number) highest = page.block;
+        }
+        if (settings.fromBlock === undefined) {
+            const state = await this.snapshot();
+            const target =
+                state.indexedHead && !settings.blockHash
+                    ? compactTarget(
+                          this.scope.deploymentBlock,
+                          settings.toBlock ?? state.indexedHead.number,
+                          state.compactTip?.number ?? state.indexedHead.number
+                      )
+                    : (settings.toBlock ?? state.indexedHead?.number);
+            if (target !== undefined) {
+                const range = state.coverage?.filter((r) => r.fromBlock <= target).at(-1);
+                if (range && (highest || range.block.number >= target))
+                    highest =
+                        range.block.number <= target
+                            ? range.block
+                            : await this.options.reader.getBlock(target);
+            }
+        }
+        if (!highest) throw new CompactHistoryPendingError();
+        if ((await this.options.reader.getBlock(highest.number)).hash !== highest.hash) {
+            await this.reconcile();
+            throw Error("Canonical history changed during compact synchronization");
+        }
+        return highest;
+    }
+
+    /** A single cursor stream handles each missing span, even across local account commits. */
+    private async *compactRange(
+        settings: PublicSyncOptions & { [compactObservation]?: CompactHeads }
+    ): AsyncGenerator<PublicHistoryPage> {
+        const { protocol, reader, protocolRpc, store } = this.options;
+        settings.signal?.throwIfAborted();
+        const size = settings.pageSize ?? 100;
+        if (!Number.isSafeInteger(size) || size < 1 || size > 256)
+            throw Error("public page size must be 1..256");
+        await protocol.validateDeployment(this.#preparationCapture?.reader(reader) ?? reader);
+        const previous = await this.reconcile();
+        const { generation } = previous;
+        // Pinning an endpoint must not force a read beyond the local reader.
+        // Only automatic discovery can shorten the requested range.
+        const observation =
+            settings[compactObservation] ??
+            (await compactHeads(
+                this.options,
+                settings.signal,
+                settings.blockHash && settings.toBlock !== undefined
+                    ? { pinnedEnd: settings.toBlock }
+                    : {}
+            ));
+        const { indexedHead: head, knownHead } = observation;
+        // Without a latest tag the pinned value is only a request bound.
+        // Do not replace a newer observed head with a historical endpoint.
+        const naturalBound =
+            !settings.blockHash || typeof reader.getLatestBlockNumber === "function";
+        if (naturalBound) {
+            // Status can arrive from a different branch than the one we checked
+            // before polling. Validate the old coverage again before moving its
+            // rollback floor, then commit only against that exact revision.
+            const stable = observation.verifiedFinalized;
+            const advancing =
+                stable &&
+                (!previous.verifiedFinalized || stable.number > previous.verifiedFinalized.number);
+            const checked =
+                previous.revision &&
+                !settings[compactObservation] &&
+                (advancing || previous.indexedHead?.hash !== head.hash)
+                    ? await this.reconcile()
+                    : previous;
+            if (checked.generation !== generation)
+                throw Error("Canonical history changed during compact observation");
+            if (advancing && (await reader.getBlock(stable.number)).hash !== stable.hash)
+                throw Error("Compact finalized header mismatch");
+            await this.storeObservedHeads(head, knownHead, stable, generation, checked.revision);
+        }
+        const lower = settings.fromBlock ?? this.scope.deploymentBlock;
+        let target = settings.toBlock ?? head.number;
+        if (
+            typeof lower !== "bigint" ||
+            typeof target !== "bigint" ||
+            lower < this.scope.deploymentBlock ||
+            (settings.toBlock !== undefined && target < lower) ||
+            target > BigInt(Number.MAX_SAFE_INTEGER)
+        )
+            throw Error("Invalid compact history range");
+        if (settings.blockHash === undefined) target = compactTarget(lower, target, head.number);
+        if (
+            settings.blockHash !== undefined &&
+            (settings.toBlock === undefined ||
+                !/^0x[0-9a-fA-F]{64}$/.test(settings.blockHash) ||
+                BigInt(settings.blockHash) === 0n ||
+                (await reader.getBlock(target)).hash.toLowerCase() !==
+                    settings.blockHash.toLowerCase())
+        )
+            throw Error("Invalid compact history endpoint");
+        const direction =
+            settings.direction ?? (settings.fromBlock === undefined ? "backward" : "forward");
+        if (direction !== "forward" && direction !== "backward")
+            throw Error("Invalid compact history direction");
+        const forward = direction === "forward";
+        const reachesHead = naturalBound && target === head.number;
+        if (reachesHead) {
+            const current = await this.snapshot();
+            const verified = current.coverage?.at(-1)?.block;
+            if (
+                !current.compactTip &&
+                verified?.number === head.number &&
+                verified.hash === head.hash
+            )
+                await store.confirmCompactTip(this.scope, generation, verified);
+        }
+        let cursor = forward ? lower : target;
+        plan: while (cursor >= lower && cursor <= target) {
+            settings.signal?.throwIfAborted();
+            let state = await this.snapshot();
+            if (state.generation !== generation) throw Error("public history generation changed");
+            const cached =
+                settings.fromBlock === undefined
+                    ? undefined
+                    : state.pages.find((p) => p.fromBlock <= cursor && p.block.number >= cursor);
+            if (cached) {
+                let page: PublicHistoryPage;
+                try {
+                    page = await store.read(cached);
+                } catch (error) {
+                    if (!(error instanceof PublicHistoryPageError)) throw error;
+                    await store.discard(this.scope, cached);
+                    continue;
+                }
+                const from = forward ? cursor : cached.fromBlock < lower ? lower : cached.fromBlock;
+                const end = !forward
+                    ? cursor
+                    : cached.block.number > target
+                      ? target
+                      : cached.block.number;
+                const block =
+                    page.headers.find((h) => h.number === end) ?? (await reader.getBlock(end));
+                if (block.number !== end || page.receipts.length || page.verifiedPositions.length)
+                    throw Error("Invalid compact cache page");
+                yield {
+                    ...page,
+                    fromBlock: from,
+                    block,
+                    headers: [
+                        ...page.headers.filter((h) => h.number >= from && h.number < end),
+                        block,
+                    ],
+                    logs: page.logs.filter(
+                        (log) => log.blockNumber! >= from && log.blockNumber! <= end
+                    ),
+                };
+                cursor = forward ? end + 1n : from - 1n;
+                continue;
+            }
+            // A public resume can skip evicted, already-verified ranges. Account scans
+            // supply explicit bounds and refill the missing pages for local processing.
+            const ranges = settings.fromBlock === undefined ? (state.coverage ?? []) : state.pages;
+            const done = ranges.find((p) => p.fromBlock <= cursor && p.block.number >= cursor);
+            if (done) {
+                cursor = forward ? done.block.number + 1n : done.fromBlock - 1n;
+                continue;
+            }
+            let fromBlock = forward ? cursor : cursor - compactSpan + 1n;
+            let toBlock = forward ? cursor + compactSpan - 1n : cursor;
+            if (fromBlock < lower) fromBlock = lower;
+            if (toBlock > target) toBlock = target;
+            for (const range of ranges) {
+                if (forward && range.fromBlock > cursor && range.fromBlock <= toBlock)
+                    toBlock = range.fromBlock - 1n;
+                if (!forward && range.block.number < cursor && range.block.number >= fromBlock)
+                    fromBlock = range.block.number + 1n;
+            }
+            this.report("download", "processing", target, state.through);
+            const query = {
+                fromBlock,
+                toBlock,
+                direction,
+                ...(settings.blockHash
+                    ? {
+                          blockHash:
+                              toBlock === target
+                                  ? settings.blockHash
+                                  : (await reader.getBlock(toBlock)).hash,
+                      }
+                    : {}),
+            };
+            const before = cursor;
+            const readsTip = reachesHead && toBlock === target;
+            let last: CanonicalBlock | undefined;
+            for await (const page of compactPages(
+                reader,
+                protocol,
+                protocolRpc,
+                query,
+                size,
+                settings.signal
+            )) {
+                this.report("validate", "processing", target, state.through);
+                settings.signal?.throwIfAborted();
+                state = await store.append(this.scope, page, generation);
+                // In reverse order the first complete interval starts at the
+                // service's accepted endpoint, even when it clips the request.
+                if (readsTip && !forward && !last)
+                    await store.confirmCompactTip(this.scope, generation, page.block);
+                last = page.block;
+                this.report("commit", "committed", target, state.through);
+                cursor = forward ? page.block.number + 1n : page.fromBlock - 1n;
+                yield page;
+                // Account decryption releases the queue between pages. Another session
+                // may have filled part of the outstanding span in the meantime. Replan
+                // only that span, without writing an overlapping page or losing the edge.
+                const start = forward ? cursor : fromBlock;
+                const end = forward ? toBlock : cursor;
+                if (start <= end) {
+                    const latest = await this.snapshot();
+                    if (latest.generation !== generation)
+                        throw Error("public history generation changed");
+                    if (
+                        latest.revision !== state.revision &&
+                        latest.pages.some(
+                            (cached) => cached.fromBlock <= end && cached.block.number >= start
+                        )
+                    ) {
+                        await this.reconcile();
+                        continue plan;
+                    }
+                }
+            }
+            if (readsTip) {
+                settings.signal?.throwIfAborted();
+                // A forward page can have a continuation. Only normal exhaustion
+                // of the complete stream certifies a clipped forward endpoint.
+                if (forward && last) await store.confirmCompactTip(this.scope, generation, last);
+                if (!last && (!state.compactTip || state.compactTip.number + 1n < fromBlock)) {
+                    // A verified adjacent prefix plus an clipped suffix can
+                    // establish the tip. An arbitrary empty response cannot.
+                    const verified = state.coverage?.at(-1)?.block;
+                    const checkpoint = observation.checkpoint;
+                    if (verified && verified.number + 1n === fromBlock)
+                        await store.confirmCompactTip(this.scope, generation, verified);
+                    else if (
+                        checkpoint &&
+                        checkpoint.number + 1n === fromBlock &&
+                        observation.generation === generation
+                    ) {
+                        const anchor = await reader.getBlock(checkpoint.number);
+                        if (anchor.number !== checkpoint.number || anchor.hash !== checkpoint.hash)
+                            throw Error("Compact account checkpoint changed");
+                        settings.signal?.throwIfAborted();
+                        await store.confirmCompactTip(this.scope, generation, anchor);
+                    }
+                }
+            }
+            // The index can clip the high suffix or leave the entire range
+            // pending. Do not immediately retry that gap against the same index.
+            if (
+                cursor === before ||
+                (forward && cursor <= toBlock) ||
+                (!forward && cursor >= fromBlock)
+            ) {
+                if (settings.blockHash) throw Error("Incomplete exact compact history");
+                if (forward) break;
+                // No overlap at the tip leaves older ranges eligible for recovery.
+                // Move the request cursor only. Never publish the skipped heights.
+                cursor = fromBlock - 1n;
+            }
+        }
+    }
+
+    private async *compactAccountPages(
+        from: bigint,
+        to: bigint,
+        direction: "forward" | "backward",
+        refill: Pick<PublicSyncOptions, "pageSize" | "signal" | "onProgress">,
+        staged?: AcquiredHistoryPage
+    ): AsyncGenerator<PublicHistoryPage> {
+        const { generation } = await this.snapshot();
+        const continuation = staged && continuations.get(staged);
+        const stream =
+            continuation ??
+            this.compactRange({
+                fromBlock: from,
+                toBlock: to,
+                direction,
+                ...refill,
+            });
+        let first = continuation ? staged : undefined;
+        while (true) {
+            refill.signal?.throwIfAborted();
+            const next = first;
+            first = undefined;
+            if (next && next.generation !== generation)
+                throw Error("public history generation changed");
+            const listener = refill.onProgress
+                ? (p: HistoryProgress) => refill.onProgress!(p)
+                : undefined;
+            if (listener) this.#coordinator.listeners.add(listener);
+            let page: PublicHistoryPage;
+            try {
+                const task = this.#coordinator.queue.then(async () => {
+                    if ((await this.snapshot()).generation !== generation)
+                        throw Error("public history generation changed");
+                    if (next) return next.page;
+                    const result = await stream.next();
+                    if ((await this.snapshot()).generation !== generation)
+                        throw Error("public history generation changed");
+                    return result.done ? undefined : result.value;
+                });
+                this.#coordinator.queue = task.catch(() => {});
+                const value = await subscribe(task, refill.signal);
+                if (!value) return;
+                page = value;
+            } finally {
+                if (listener) this.#coordinator.listeners.delete(listener);
+            }
+            if (page.fromBlock < from || page.block.number > to)
+                throw Error("Compact page outside account range");
+            yield page;
+        }
+    }
+
     private async synchronizeResume(
         settings: Omit<PublicSyncOptions, "signal" | "onProgress">
     ): Promise<CanonicalBlock> {
@@ -572,6 +980,10 @@ export class PublicHistory {
         refill?: { pageSize?: number; signal?: AbortSignal; onProgress?: HistoryProgressListener },
         staged?: AcquiredHistoryPage
     ): AsyncGenerator<PublicHistoryPage> {
+        if (this.source === "compact" && refill) {
+            yield* this.compactAccountPages(from, to, "forward", refill, staged);
+            return;
+        }
         let cursor = from;
         const generation = (await this.snapshot()).generation;
         while (cursor <= to) {
@@ -605,7 +1017,8 @@ export class PublicHistory {
                     `public history unavailable at ${cursor}; synchronize the missing range`
                 );
             const end = page.block.number < to ? page.block.number : to;
-            const block = page.headers.find((h) => h.number === end)!;
+            const block = page.headers.find((h) => h.number === end);
+            if (!block) throw Error("public history slice anchor unavailable offline");
             yield {
                 ...page,
                 fromBlock: cursor,
@@ -627,6 +1040,10 @@ export class PublicHistory {
         refill?: { pageSize?: number; signal?: AbortSignal; onProgress?: HistoryProgressListener },
         staged?: AcquiredHistoryPage
     ): AsyncGenerator<PublicHistoryPage> {
+        if (this.source === "compact" && refill) {
+            yield* this.compactAccountPages(from, to, "backward", refill, staged);
+            return;
+        }
         let cursor = to;
         const generation = (await this.snapshot()).generation;
         while (cursor >= from) {

@@ -26,6 +26,8 @@ The exported `ProtocolRpcReader` requires only `getBlock` and `isKnownRoot`. Can
 
 | Client method | Result |
 | --- | --- |
+| `getEvents(context, request, { signal }?)` | One compact page with fragments and an opaque cursor |
+| `scanEvents(context, range, { signal }?)` | Async iterator of completed `{ covered, blocks }` intervals |
 | `getNoteUpdates(context, range)` | `{block, notes: ProtocolNoteOutput[]}` |
 | `getCreditTransitions(context, range)` | `{block, transitions: ProtocolCreditTransition[]}` |
 | `getNote(context, commitment, block)` | `{output, membership}` or `null`; ordinary Notes only |
@@ -43,7 +45,7 @@ Mixed `getUpdates`, `getEncryptedOutputs`, `getOutputs`, `getCreditOutputs`, `ge
 
 The client fetches public Note updates and Credit transitions without sending account detection keys. Detection and authenticated decryption run locally through wallet adapters. Clients must authenticate receipts, decrypt locally, recompute commitments and check canonical consumption before applying financial state. Indexed grant-status/consumption values remain observations: canonical block binding alone is not a storage proof of their values; compare them with independent contract reads when authorizing operations.
 
-Ranges permit at most the exported `MAX_UPDATE_BLOCKS = 10000` inclusive blocks and must lie within deployment/indexed history. Clients validate anchors, duplicate/position conflicts, envelope bounds and per-item canonical block context, then recheck the end block. Range/status/transaction requests support `signal`; transport supports `timeoutMs` and optional bearer `token`. `ProtocolRpcError` exposes a safe `kind` and optional numeric code; credentials and upstream error text are redacted.
+Note and Credit update ranges permit at most the exported `MAX_UPDATE_BLOCKS = 10000` inclusive blocks and must lie within deployment/indexed history. Clients validate anchors, duplicate/position conflicts, envelope bounds and per-item canonical block context, then recheck the end block. Range/status/transaction requests support `signal`; transport supports `timeoutMs` and optional bearer `token`. `ProtocolRpcError` exposes a safe `kind` and optional numeric code; credentials and upstream error text are redacted.
 
 Transaction availability is independent of execution success. `not_found` means no mined receipt (possibly pending), with null block/status/collections. `pending_index` has an independently checked mined block and receipt status but null collections. `indexed` has typed arrays, empty for unrelated/reverted transactions. Indexed results require a canonical checkpoint; stale observed heads are retained only for unindexed availability. Every returned item must match the requested transaction. These methods do not poll or construct a range fallback.
 
@@ -51,7 +53,25 @@ Block numbers, tree IDs and timestamps normalize to bigint. ABI uint64/uint256 e
 
 `ProtocolDeployment`/`ContractDeployment` are defined in this package. Deployment records contain chain ID, Protocol and optional receiving/broadcaster registries with address, runtime hash and start block. `getReceivingAddress` and `getBroadcasters` preserve independent registry validation. SDK/Protocol consumers must not maintain a second deployment catalog.
 
-The synchronized server uses index format 3 and snapshot format 2; existing operators must follow its explicit backup/fresh-reindex/rollback guide. This client does not migrate server databases or wallet stores.
+### Compact event history
+
+Protocol RPC v1.4.0 supports `invisi_getEvents`. Pin a deployment before requesting events. Each request covers at most `MAX_EVENT_BLOCKS` (1,000,000 inclusive heights) within the JSON safe-integer range. The client checks the deployment, ABI field types, active emitters, version, direction, order, fragment identities and coverage. Block heights, timestamps and ABI integers are returned as bigint.
+
+```ts
+const range = { fromBlock, toBlock, direction: "backward" as const };
+for await (const { covered, blocks } of rpc.scanEvents(protocol.context, range, { signal })) {
+    const anchor = await chainReader.getBlock(covered.through);
+    if (anchor.number !== covered.through || anchor.hash.toLowerCase() !== covered.endHash)
+        throw Error("History anchor changed");
+    await processAndCommitInterval(covered, blocks);
+}
+```
+
+Omitting `blockHash` lets the server clip `toBlock` to its local `indexedHead`. A completed interval may extend beyond native finality. Recheck its hash before reuse and track the finalized checkpoint independently. Supplying the nonzero hash of `toBlock` requires that exact endpoint in either direction. `scanEvents` keeps bounds fixed, follows cursors, and assembles split heights before yielding. It limits buffered fragments for a single height to 64 MiB of encoded JSON. An over-limit height remains pending. An empty block list can cover a large interval. A scan can also yield nothing when the entire range remains pending. Keep gaps for a later scan. A standalone `getEvents` page can contain the start of an incomplete height, so callers managing cursors directly must retain pending fragments and commit only complete, checked intervals.
+
+On a continuation error `-32102` with reason `CURSOR_INVALID` or no error data (RPC v1.4.0), `scanEvents` rechecks the highest delivered endpoint, if any, and restarts from the first unfinished height. Each scan allows at most two restarts. An unfinished block restarts at part zero. Completed intervals are never delivered again within the scan. An explicit `ANCHOR_MISMATCH`, an unknown reason, or a failed endpoint check stops the scan. Check canonical history before starting a new scan after an error. Recovery only issues read requests. It never retries a payment.
+
+These methods return public index data without independently loading receipts or establishing chain inclusion. Use the session for local detection, decryption, membership and spend checks. Errors preserve the JSON-RPC code. For `-32101`, retry later. Leave an oversized transaction (`-32103`) pending until independently recovered. Stop processing on an index or finality conflict (`-32104`).
 
 ### Trusted Protocol RPC chain reader
 

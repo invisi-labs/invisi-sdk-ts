@@ -98,6 +98,11 @@ function header(raw: unknown, hash: unknown): CanonicalBlock {
 export class TrustedProvider implements ChainReader {
     readonly #read: (request: unknown) => Promise<Record<string, unknown>>;
     readonly #scope: DeploymentContext;
+    readonly #client: ProtocolRpcClient;
+    /** @internal Compact discovery is automatic only for the same trusted publisher. */
+    trustsCompactEvents(client: ProtocolRpcClient): boolean {
+        return this.#client.sharesPublisher(client);
+    }
     readonly #readHeaders: (
         from: number,
         to: number
@@ -105,6 +110,7 @@ export class TrustedProvider implements ChainReader {
     readonly #readBatch: (requests: readonly unknown[]) => Promise<Record<string, unknown>[]>;
     constructor(client: ProtocolRpcClient, scope: DeploymentContext) {
         this.#scope = { ...scope };
+        this.#client = client;
         this.#read = client.trustedChainState(this.#scope);
         this.#readBatch = client.trustedChainStateBatch(this.#scope);
         this.#readHeaders = client.trustedBlockHeaders(this.#scope);

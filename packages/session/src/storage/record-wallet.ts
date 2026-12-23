@@ -12,7 +12,7 @@ import {
     type RecordWrite,
     type RecordRow,
 } from "./store";
-import type { WalletScope, WalletState } from "./state";
+import { walletRequiresResync, type WalletScope, type WalletState } from "./state";
 
 export const WALLET_RECORD_KINDS = [
     "notes",
@@ -286,12 +286,16 @@ export class RecordWalletPersistence {
             "rowSequence",
             "rowLocation",
             "recoveryBoundary",
+            "compactHistory",
             "creditReplayFrom",
             "creditReplayRevision",
         ] as const;
         const points = [
             "observedThrough",
             "discoveryThrough",
+            "compactFinalized",
+            "compactIndexedHead",
+            "compactRebuildCheckpoint",
             "creditReplayThrough",
             "creditReplayTarget",
         ] as const;
@@ -344,6 +348,7 @@ export class RecordWalletPersistence {
         row.revision = state.revision;
         if (state.publicHistoryGeneration !== undefined)
             row.publicHistoryGeneration = state.publicHistoryGeneration;
+        if (state.compactHistory) row.compactHistory = true;
         (row[kind] ??= {})[id] = value as never;
         return {
             key,
@@ -379,7 +384,11 @@ export class RecordWalletPersistence {
             throw Error("invalid encrypted wallet row locator");
         return { sequence, key: value.rowLocation };
     }
-    async transaction<T>(scope: WalletScope, action: (draft: WalletState) => T): Promise<T> {
+    async transaction<T>(
+        scope: WalletScope,
+        action: (draft: WalletState) => T,
+        stableArchive?: { generation: number; kind: WalletRecordKind; rows: RecordRow[] }
+    ): Promise<T> {
         for (let attempt = 0; attempt < 100; attempt++) {
             const loaded = await this.read(scope),
                 base = loaded.state,
@@ -411,7 +420,14 @@ export class RecordWalletPersistence {
                 for (const [id, value] of after) {
                     const archive = cold.has(identity(kind, id)),
                         old = loaded.rows.get(identity(kind, id));
-                    if (old && !archive && equalRecord(before.get(id), value)) continue;
+                    if (
+                        old &&
+                        !archive &&
+                        equalRecord(before.get(id), value) &&
+                        (!draft.compactHistory ||
+                            base.publicHistoryGeneration === draft.publicHistoryGeneration)
+                    )
+                        continue;
                     const located = old
                         ? { sequence: sequenceOf(old), key: old.key }
                         : loaded.root.recordLayout === "rows-v1"
@@ -445,6 +461,28 @@ export class RecordWalletPersistence {
                             }),
                         },
                     });
+                }
+            }
+            // Only rows verified below the common ancestor may follow the
+            // new generation without re-entering the active inventory.
+            if (stableArchive) {
+                const { kind, rows, generation } = stableArchive;
+                const binding = { ...draft, publicHistoryGeneration: generation };
+                for (const row of rows) {
+                    const [id, value] = await this.decode(scope, kind, row, loaded.root);
+                    if (writes.has(row.key) || draft[kind]?.[id]) continue;
+                    const current = await this.records.read(row.key);
+                    if (current?.revision !== row.revision) continue;
+                    const write = await this.encodeRow(
+                        scope,
+                        binding,
+                        kind,
+                        id,
+                        value,
+                        true,
+                        sequenceOf(row)
+                    );
+                    writes.set(write.key, write);
                 }
             }
             draft.rowSequence = counter;
@@ -496,37 +534,112 @@ export class RecordWalletPersistence {
         }
         throw Error("wallet transaction contention limit exceeded");
     }
-    async restoreReorgedOperations(scope: WalletScope, fromBlock: bigint): Promise<void> {
+    async restoreReorgedOperations(
+        scope: WalletScope,
+        fromBlock: bigint,
+        generation?: number
+    ): Promise<void> {
         const root = await this.root(scope);
         if (root.recordLayout !== "rows-v1") return;
         if (!root.invalidated)
             throw Error("archived journals can only be restored while inventory is invalidated");
+        // A note created before the fork may have been archived as spent only
+        // on the orphaned branch. Restore these inputs before truncating it.
+        const compactAccount = !!(
+            root.compactHistory ||
+            root.compactFinalized ||
+            root.compactIndexedHead
+        );
+        if (compactAccount)
+            for (const kind of ["notes", "credits"] as const) {
+                let after: string | undefined;
+                for (;;) {
+                    const page = await this.records.readPage(prefix(scope, kind, true), after, 64);
+                    const restored: [
+                        string,
+                        import("./state").StoredNote | import("./state").StoredCredit,
+                    ][] = [];
+                    const stable: RecordRow[] = [];
+                    for (const row of page) {
+                        const [id, value, rowState] = await this.decode(scope, kind, row, root);
+                        const record = value as
+                            import("./state").StoredNote | import("./state").StoredCredit;
+                        if (
+                            record.blockNumber < fromBlock &&
+                            record.checkedThrough &&
+                            record.checkedThrough.number < fromBlock
+                        ) {
+                            if (
+                                generation !== undefined &&
+                                rowState.compactHistory &&
+                                rowState.publicHistoryGeneration !== generation
+                            )
+                                stable.push(row);
+                            continue;
+                        }
+                        restored.push([id, record]);
+                    }
+                    if (restored.length || stable.length)
+                        await this.transaction(
+                            scope,
+                            (draft) => {
+                                if (!draft.invalidated)
+                                    throw Error("wallet changed during archive recovery");
+                                for (const [id, record] of restored) {
+                                    record.spent = "unknown";
+                                    if ("note" in record) draft.notes[id] ??= record;
+                                    else draft.credits[id] ??= record;
+                                }
+                            },
+                            generation !== undefined && stable.length
+                                ? { generation, kind, rows: stable }
+                                : undefined
+                        );
+                    if (page.length < 64) break;
+                    after = page.at(-1)!.key;
+                }
+            }
         let after: string | undefined;
         while (true) {
             const rows = await this.records.readPage(prefix(scope, "operations", true), after, 64);
             const operations: import("./state").OperationRecord[] = [];
+            const stable: RecordRow[] = [];
             for (const row of rows) {
-                const [, value] = await this.decode(scope, "operations", row, root);
+                const [, value, rowState] = await this.decode(scope, "operations", row, root);
                 const operation = value as import("./state").OperationRecord;
                 const externalized = (operation.payload as { externalized?: boolean } | undefined)
                     ?.externalized;
                 if (
-                    externalized &&
+                    (externalized || (compactAccount && operation.status === "confirmed")) &&
                     (!operation.confirmedAt || operation.confirmedAt.number >= fromBlock)
                 )
                     operations.push(operation);
+                else if (
+                    generation !== undefined &&
+                    rowState.compactHistory &&
+                    rowState.publicHistoryGeneration !== generation &&
+                    operation.confirmedAt &&
+                    operation.confirmedAt.number < fromBlock
+                )
+                    stable.push(row);
             }
-            if (operations.length)
-                await this.transaction(scope, (draft) => {
-                    if (!draft.invalidated)
-                        throw Error("wallet rebuild raced archived journal restoration");
-                    for (const operation of operations) {
-                        if (draft.operations[operation.id]) continue;
-                        draft.operations[operation.id] = { ...operation, status: "reorged" };
-                        for (const id of operation.inputs)
-                            if (!draft.reservations[id]) draft.reservations[id] = operation.id;
-                    }
-                });
+            if (operations.length || stable.length)
+                await this.transaction(
+                    scope,
+                    (draft) => {
+                        if (!draft.invalidated)
+                            throw Error("wallet rebuild raced archived journal restoration");
+                        for (const operation of operations) {
+                            if (draft.operations[operation.id]) continue;
+                            draft.operations[operation.id] = { ...operation, status: "reorged" };
+                            for (const id of operation.inputs)
+                                if (!draft.reservations[id]) draft.reservations[id] = operation.id;
+                        }
+                    },
+                    generation !== undefined && stable.length
+                        ? { generation, kind: "operations", rows: stable }
+                        : undefined
+                );
             if (rows.length < 64) break;
             after = rows.at(-1)!.key;
         }
@@ -626,8 +739,9 @@ export class RecordWalletPersistence {
                 value,
                 archived: item.archived,
                 canonical:
-                    !root.invalidated &&
-                    state.publicHistoryGeneration === root.publicHistoryGeneration
+                    !walletRequiresResync(root) &&
+                    state.publicHistoryGeneration === root.publicHistoryGeneration &&
+                    state.compactHistory === root.compactHistory
                         ? "current"
                         : "unknown",
             });

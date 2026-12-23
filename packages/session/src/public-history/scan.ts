@@ -1,12 +1,25 @@
 import {
+    compactHeads,
+    compactTarget,
+    CompactHistoryPendingError,
+    retainCompactTarget,
+} from "./compact";
+import {
     createPreparationCapture,
     preparationHistoryCapture,
     type PreparationCapture,
 } from "../sync/preparation-capture";
 import { retainPreparationSnapshot } from "../sync/preparation-snapshot";
+import {
+    offlineRebuildCheckpoint,
+    publicHistoryChanged,
+    receiptAuditRequired,
+    recoverCompactWallet,
+    reconcileCompactWallet,
+} from "./rewind";
 import { priorityPages, accountCoverage, firstScanRange } from "./scan-order";
 import { authenticatedDecryptor, type DeliveryDecryptor } from "@invisi-labs/primitives";
-import type { ChainReader, CanonicalBlock } from "@invisi-labs/protocol";
+import type { ChainReader, CanonicalBlock, ProtocolDataProvider } from "@invisi-labs/protocol";
 import type { WalletSessionInfrastructure } from "../operations/operation-types";
 import {
     walletBalances,
@@ -48,13 +61,26 @@ export async function fenceHistory(
     const publicState = await history.snapshot();
     const generation = publicState.generation;
     let state = await read();
+    if (await recoverCompactWallet(history, store, scope, state, publicState)) state = await read();
+    if (
+        state.compactHistory &&
+        history.source === "receipts" &&
+        (!state.invalidated || state.invalidated === receiptAuditRequired)
+    ) {
+        // Do not rewrite the operation journal merely because the caller
+        // opened a different discovery source. The audit still needs a reset.
+        return { ...state, invalidated: receiptAuditRequired };
+    }
     if (
         (state.publicHistoryGeneration ?? (state.observedThrough ? 1 : generation)) !==
             generation &&
         !state.invalidated
     ) {
         await store.transaction(scope, (draft) => {
-            draft.invalidated = "Public history changed; rebuild inventory from canonical data";
+            if (draft.revision !== state.revision)
+                throw Error("wallet changed during public history check");
+            draft.invalidated = publicHistoryChanged;
+            if (draft.compactHistory && history.source === "compact") return;
             for (const record of [...Object.values(draft.notes), ...Object.values(draft.credits)])
                 record.spent = "unknown";
             for (const operation of Object.values(draft.operations)) {
@@ -72,6 +98,7 @@ export async function fenceHistory(
     }
     if (
         state.invalidated &&
+        !(state.compactHistory && history.source === "compact") &&
         store.restoreReorgedOperations &&
         state.archiveFenceGeneration !== generation
     ) {
@@ -106,19 +133,23 @@ function localReader(history: PublicHistory, reader: ChainReader, offline: boole
         },
     });
 }
-function publicProvider(options: WalletSessionInfrastructure, offline: boolean) {
+function publicProvider(
+    history: PublicHistory,
+    options: WalletSessionInfrastructure,
+    offline: boolean
+): Pick<ProtocolDataProvider, "getMembership" | "getMemberships"> {
+    if (offline)
+        return {
+            async getMembership() {
+                throw Error("membership unavailable offline; retry online");
+            },
+        };
     const provider = options.protocolRpc!;
-    if (!offline) return provider;
-    return new Proxy(provider, {
-        get(target, property) {
-            if (property === "getMembership")
-                return async () => {
-                    throw Error("recovered Credit membership unavailable offline; retry online");
-                };
-            const value = Reflect.get(target, property, target);
-            return typeof value === "function" ? value.bind(target) : value;
-        },
-    });
+    return history.source === "compact" &&
+        "compactMembershipProvider" in provider &&
+        typeof provider.compactMembershipProvider === "function"
+        ? provider.compactMembershipProvider()
+        : provider;
 }
 async function validateInventoryDeployment(
     options: WalletSessionInfrastructure,
@@ -146,16 +177,28 @@ export async function scanAccount(
     const store = options.store;
     if (!store || !options.chainReader || !options.protocolRpc)
         throw Error("account scan requires store, Chain RPC and Protocol RPC");
-    const base = await fenceHistory(history, store, scope),
-        publicState = await history.snapshot();
+    if (!settings.offline && (!staged || history.source === "receipts"))
+        await reconcileCompactWallet(history, store, scope);
+    let base = await fenceHistory(history, store, scope);
+    const publicState = await history.snapshot();
+    if (
+        base.invalidated &&
+        settings.offline &&
+        (history.source === "compact" || base.compactHistory)
+    )
+        throw Error("wallet state is invalidated; synchronize online before rebuilding");
     if (base.invalidated && !settings.reset)
         throw Error("wallet state is invalidated; rebuild required");
-    const target =
-        settings.toBlock ??
-        publicState.indexedHead?.number ??
-        publicState.coverage?.at(-1)?.block.number ??
-        publicState.through?.number;
-    if (target === undefined) throw Error("public history has no complete checkpoint");
+    const pendingBranch =
+        settings.offline && history.source === "compact"
+            ? offlineRebuildCheckpoint(
+                  base,
+                  publicState,
+                  history.scope.deploymentBlock,
+                  !!settings.reset
+              )
+            : undefined;
+    const automatic = settings.toBlock === undefined && settings.fromBlock === undefined;
     if (
         settings.reset &&
         settings.fromBlock !== undefined &&
@@ -166,20 +209,94 @@ export async function scanAccount(
     const size = settings.pageSize ?? 100;
     if (!Number.isInteger(size) || size < 1 || size > 256)
         throw Error("public page size must be 1..256");
+    // Explicit [H + 1, H] means refresh known inputs at the chain head only.
+    // No event query or discovery checkpoint is required, even if the index lags H.
+    const stateOnly =
+        typeof settings.toBlock === "bigint" &&
+        lower === settings.toBlock + 1n &&
+        !settings.reset &&
+        !settings.offline &&
+        settings.refreshState !== false;
+    const observation =
+        history.source === "compact" && !stateOnly && !settings.offline && !staged
+            ? await compactHeads(
+                  history.options,
+                  settings.signal,
+                  settings.reset ? {} : { account: base }
+              )
+            : undefined;
+    const requested =
+        settings.toBlock ??
+        observation?.indexedHead.number ??
+        publicState.indexedHead?.number ??
+        publicState.coverage?.at(-1)?.block.number ??
+        publicState.through?.number;
+    if (requested === undefined) throw Error("public history has no complete checkpoint");
+    let target = requested;
     if (lower < history.scope.deploymentBlock || target < history.scope.deploymentBlock)
         throw Error("account scan precedes deployment");
+    if (
+        history.source === "compact" &&
+        (typeof lower !== "bigint" ||
+            typeof target !== "bigint" ||
+            (settings.toBlock !== undefined && lower > target && !stateOnly) ||
+            target > BigInt(Number.MAX_SAFE_INTEGER))
+    )
+        throw Error("Invalid compact wallet range");
+    if (observation) {
+        base = await retainCompactTarget(history, store, scope, base, observation, settings.signal);
+        target = compactTarget(lower, requested, observation.indexedHead.number);
+    }
+    const initial = firstScanRange(
+        base,
+        publicState,
+        history.scope.deploymentBlock,
+        lower,
+        target,
+        size,
+        !!settings.reset,
+        history.source === "compact"
+    );
+    if (initial && pendingBranch && !settings.reset) {
+        // Merging an offline suffix would erase the old endpoint. Refuse the
+        // merge and fence spending until an online scan checks that endpoint.
+        if (!base.compactRebuildCheckpoint)
+            await store.transaction(scope, (draft) => {
+                if (draft.revision !== base.revision)
+                    throw Error("wallet changed during offline branch check");
+                draft.compactRebuildCheckpoint = { ...pendingBranch };
+                delete draft.preparationSnapshot;
+            });
+        throw Error("Offline history continuity unavailable; canonical resync required");
+    }
     const boundary =
-        (!settings.reset ? base.recoveryBoundary : undefined) ??
-        firstScanRange(
-            base,
-            publicState,
-            history.scope.deploymentBlock,
-            lower,
-            target,
-            size,
-            !!settings.reset
-        )?.fromBlock ??
-        lower;
+        (!settings.reset ? base.recoveryBoundary : undefined) ?? initial?.fromBlock ?? lower;
+    if (
+        !initial &&
+        observation &&
+        target === observation.indexedHead.number &&
+        observation.checkpoint?.number === target &&
+        observation.generation === publicState.generation
+    ) {
+        if (observation.checkpoint.hash !== observation.indexedHead.hash)
+            throw Error("Compact account checkpoint changed");
+        const cache = history.options.store;
+        const checked = await history.validateCanonical();
+        await cache.noteHead(
+            history.scope,
+            observation.indexedHead,
+            observation.knownHead,
+            observation.verifiedFinalized,
+            publicState.generation,
+            checked.revision
+        );
+        if (publicState.compactTip?.number !== target)
+            await cache.confirmCompactTip(
+                history.scope,
+                publicState.generation,
+                observation.indexedHead
+            );
+    }
     const capture = settings.offline ? undefined : createPreparationCapture();
     const normalReader = localReader(history, options.chainReader!, !!settings.offline);
     const reader = capture?.reader(normalReader, true, false) ?? normalReader;
@@ -205,12 +322,13 @@ export async function scanAccount(
             return active.decryptCredit(...args);
         },
     };
+    const memberships = publicProvider(history, options, !!settings.offline);
     const updater = new WalletUpdater({
         protocol: options.protocol,
         scope,
         store,
         reader,
-        protocolRpc: publicProvider(options, !!settings.offline),
+        protocolRpc: memberships,
         ...(capture ? { preparationCapture: capture } : {}),
         viewing,
         receivingKeys: receiving.getReceivingKeys(),
@@ -243,6 +361,7 @@ export async function scanAccount(
             lower,
             target,
             size,
+            ...(observation ? { observation } : {}),
             ...(settings.reset ? { reset: true } : {}),
             ...(settings.offline ? { offline: true } : {}),
             ...(settings.signal ? { signal: settings.signal } : {}),
@@ -260,18 +379,30 @@ export async function scanAccount(
         };
         certifyHistoryBatch(batch, page);
         reportProgress(settings.onProgress, { phase: "validate", state: "processing", target });
-        const observation = (await history.snapshot()).knownHead ?? batch.block;
+        const pageSnapshot = await history.snapshot();
+        const observation = pageSnapshot.knownHead ?? batch.block;
         const result = await updater.applyUpdates(batch, {
             ...(settings.signal ? { signal: settings.signal } : {}),
             ...(settings.reset && first ? { reset: true } : {}),
+            ...(pendingBranch && first ? { compactRebuildCheckpoint: pendingBranch } : {}),
             refreshState: !settings.offline && settings.refreshState !== false,
             observationBlock: settings.offline ? batch.block : observation,
+            ...(history.source === "compact" && pageSnapshot.indexedHead
+                ? { compactIndexedHead: pageSnapshot.indexedHead }
+                : {}),
+            ...(!settings.offline && pageSnapshot.verifiedFinalized
+                ? { compactFinalized: pageSnapshot.verifiedFinalized }
+                : {}),
             discoveryFrom: page.fromBlock,
-            recoveryBoundary: boundary,
+            recoveryBoundary:
+                first && (history.source === "compact" || settings.reset)
+                    ? page.fromBlock
+                    : boundary,
             discoveryBlock: { number: page.block.number, hash: page.block.hash },
             queueCreditReplay: direction === "backward" || !base.discoveryThrough,
 
             ...(settings.inventoryOnly ? { inventoryOnly: true } : {}),
+            compactHistory: history.source === "compact",
             historyGeneration: publicState.generation,
             beforeCommit: () => beforeCommit(settings.offline ? batch.block : observation),
         });
@@ -290,11 +421,39 @@ export async function scanAccount(
             ...(state.discoveryThrough ? { accountThrough: state.discoveryThrough } : {}),
         });
     }
-    const block = await reader.getBlock(target);
-    // A completely empty/new range still refreshes existing nullifiers and Credit grant statuses.
+    // The index/observation head may be newer than the readable event feed.
+    // Only a contiguous committed prefix of this request is a safe resume point.
+    let completed = target;
+    let endHash: CanonicalBlock["hash"] | undefined;
+    if (history.source === "compact" && !stateOnly) {
+        if (first && initial) {
+            const tip = (await history.snapshot()).compactTip;
+            if (!automatic || settings.reset || !tip || base.discoveryThrough?.hash !== tip.hash)
+                throw new CompactHistoryPendingError();
+        }
+        const current = await store.readSnapshot(scope);
+        if (current.invalidated) throw Error("wallet state is invalidated; rebuild required");
+        const prefix = accountCoverage(current, history.scope.deploymentBlock).find(
+            (range) => range.fromBlock <= lower && range.block.number >= lower
+        );
+        if (!prefix) throw new CompactHistoryPendingError();
+        if (prefix.block.number <= completed) {
+            completed = prefix.block.number;
+            endHash = prefix.block.hash;
+        }
+    }
+    const block = await reader.getBlock(completed);
+    if (block.number !== completed || (endHash !== undefined && block.hash !== endHash))
+        throw Error("account scan checkpoint changed; synchronize again");
+    // An already covered range or explicit state refresh still checks known inputs.
     if (first && !settings.offline && settings.refreshState !== false) {
+        const latest =
+            history.source === "compact" && !stateOnly
+                ? (await history.snapshot()).knownHead
+                : undefined;
+        const anchor = latest && latest.number > completed ? latest : block;
         const page = {
-            fromBlock: target,
+            fromBlock: completed,
             block,
             headers: [block],
             receipts: [],
@@ -310,17 +469,27 @@ export async function scanAccount(
         await updater.applyUpdates(batch, {
             ...(settings.signal ? { signal: settings.signal } : {}),
             ...(settings.inventoryOnly ? { inventoryOnly: true } : {}),
+            // No history was consumed, so leave the discovery source unchanged.
             historyGeneration: publicState.generation,
-            beforeCommit: () => beforeCommit(block),
+            observationBlock: anchor,
+            ...(observation
+                ? { compactIndexedHead: observation.indexedHead }
+                : history.source === "compact" && publicState.indexedHead
+                  ? { compactIndexedHead: publicState.indexedHead }
+                  : {}),
+            ...(observation?.verifiedFinalized
+                ? { compactFinalized: observation.verifiedFinalized }
+                : {}),
+            beforeCommit: () => beforeCommit(anchor),
         });
     }
-    if (!settings.offline && lower <= target) {
+    if (!settings.offline && lower <= completed) {
         const replay = await replayCredits(
             history,
             options,
             scope,
             decryptor,
-            target,
+            completed,
             settings,
             capture,
             deploymentReads
@@ -343,7 +512,8 @@ export async function scanAccount(
             async () => {
                 if ((await history.snapshot()).generation !== publicState.generation)
                     throw Error("public history generation changed during preparation retention");
-            }
+            },
+            memberships
         );
     }
     return { block, notes, credits, balances: walletBalances(await store.readSnapshot(scope)) };
@@ -363,7 +533,7 @@ async function replayCredits(
     const store = options.store!,
         state = await store.readSnapshot(scope);
     if (state.creditReplayFrom === undefined) return 0;
-    const generation = (await history.snapshot()).generation;
+    const { generation, knownHead } = await history.snapshot();
     const requiredRange = accountCoverage(state, history.scope.deploymentBlock).at(-1)?.block;
     const required =
         state.creditReplayTarget &&
@@ -378,13 +548,17 @@ async function replayCredits(
     const sourceReader = localReader(history, options.chainReader!, false);
     const reader = capture?.reader(sourceReader, true, false) ?? sourceReader,
         block = await reader.getBlock(target),
+        observation =
+            history.source === "compact" && knownHead && knownHead.number > target
+                ? knownHead
+                : block,
         receiving = options.wallet.getReceivingAddress();
     const updater = new WalletUpdater({
         protocol: options.protocol,
         scope,
         store,
         reader,
-        protocolRpc: options.protocolRpc!,
+        protocolRpc: publicProvider(history, options, false),
         ...(capture ? { preparationCapture: capture } : {}),
         viewing: authenticatedDecryptor(
             options.wallet.ownerAddress,
@@ -425,20 +599,27 @@ async function replayCredits(
         certifyHistoryBatch(batch, page);
         const result = await updater.applyUpdates(batch, {
             creditOnly: true,
+            observationBlock: observation,
             creditReplayBlock: { number: page.block.number, hash: page.block.hash },
             creditReplayComplete: page.block.number >= required,
             creditReplayRevision: replayRevision,
             refreshState: settings.refreshState !== false,
+            compactHistory: history.source === "compact",
             historyGeneration: generation,
             ...(settings.signal ? { signal: settings.signal } : {}),
             beforeCommit: async () => {
                 settings.signal?.throwIfAborted();
-                await validateInventoryDeployment(options, settings, block, deploymentReads);
+                await validateInventoryDeployment(options, settings, observation, deploymentReads);
                 if ((await history.snapshot()).generation !== generation)
                     throw Error("public history generation changed during Credit recovery");
                 if ((await options.chainReader!.getChainId()) !== scope.chainId)
                     throw Error("Credit recovery chain identity changed");
-                if ((await options.chainReader!.getBlock(target)).hash !== block.hash)
+                if (
+                    (await options.chainReader!.getBlock(target)).hash !== block.hash ||
+                    (observation.number !== target &&
+                        (await options.chainReader!.getBlock(observation.number)).hash !==
+                            observation.hash)
+                )
                     throw Error("canonical history changed during Credit recovery");
             },
         });
@@ -474,7 +655,7 @@ export async function retryUnresolved(
         scope,
         store: options.store!,
         reader,
-        protocolRpc: publicProvider(options, !!settings.offline),
+        protocolRpc: publicProvider(history, options, !!settings.offline),
         viewing: authenticatedDecryptor(
             options.wallet.ownerAddress,
             decryptor,
@@ -507,6 +688,7 @@ export async function retryUnresolved(
             ...(settings.signal ? { signal: settings.signal } : {}),
             queueCreditReplay: true,
             refreshState: !settings.offline && settings.refreshState !== false,
+            compactHistory: history.source === "compact",
             historyGeneration: snapshot.generation,
             beforeCommit: async () => {
                 settings.signal?.throwIfAborted();

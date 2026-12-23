@@ -1,4 +1,13 @@
 import {
+    completeEvents,
+    eventParams,
+    parseEvents,
+    type EventsPage,
+    type EventsRequest,
+    type EventsRange,
+    type EventsInterval,
+} from "../queries/events";
+import {
     parseTrustedNote,
     type TrustedNoteFinality,
     type TrustedNoteLookup,
@@ -49,6 +58,7 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
     readonly #options: ProtocolRpcClientOptions;
     #deployment: Readonly<ProtocolDeployment> | undefined;
     #nextId = 1;
+    #publisher = {};
     #explicitDeployment: boolean;
     #historyBatch?: {
         roots: Map<bigint, Promise<unknown[]>>;
@@ -71,6 +81,7 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
             reader,
         });
         client.#explicitDeployment = this.#explicitDeployment;
+        client.#publisher = this.#publisher;
         return client;
     }
 
@@ -348,10 +359,20 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
             )
                 invalid("Invalid JSON-RPC error");
             // Remote text and data may echo credentials or detection material.
+            let reason: ProtocolRpcError["reason"];
+            if (method === "invisi_getEvents" && error.code === -32102 && error.data != null) {
+                const value =
+                    typeof error.data === "object" && "reason" in error.data
+                        ? error.data.reason
+                        : undefined;
+                reason =
+                    value === "CURSOR_INVALID" || value === "ANCHOR_MISMATCH" ? value : "UNKNOWN";
+            }
             throw new ProtocolRpcError(
                 "Protocol RPC returned an error",
                 "rpc",
-                error.code as number
+                error.code as number,
+                reason
             );
         }
         return body.result;
@@ -384,6 +405,35 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
         const status = await this.readStatusMetadata(context, options);
         if (status.finality !== undefined) parseFinality(status.finality);
         return status.indexedHead === null ? null : this.canonical(status.indexedHead);
+    }
+
+    /** @internal Bound automatic compact reads before requesting a canonical header.
+     * A faster index may advertise a height beyond this reader's current chain.
+     */
+    async getCompactHistoryHead(
+        context: DeploymentContext,
+        maximum: bigint,
+        options: { signal?: AbortSignal } = {}
+    ) {
+        return (await this.getCompactHistoryStatus(context, maximum, options)).indexedHead;
+    }
+
+    /** @internal Use one status snapshot. The session must authenticate the
+     * claimed finalized tag with its selected chain reader before storing it. */
+    async getCompactHistoryStatus(
+        context: DeploymentContext,
+        maximum: bigint | undefined,
+        options: { signal?: AbortSignal } = {}
+    ) {
+        const status = await this.readStatusMetadata(context, options);
+        const finality = status.finality === undefined ? undefined : parseFinality(status.finality);
+        if (status.indexedHead === null) return { indexedHead: null, finality };
+        const claimed = blockReference(status.indexedHead);
+        if (maximum === undefined || claimed.number <= maximum)
+            return { indexedHead: await this.canonical(status.indexedHead), finality };
+        const bounded = await this.reader.getBlock(maximum);
+        if (bounded.number !== maximum) invalid("Wrong compact history head");
+        return { indexedHead: bounded, finality };
     }
 
     private async readStatusMetadata(
@@ -472,6 +522,40 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
         )
             invalid("RPC query block changed during query");
     }
+    /** @internal True only for this pinned client and its reader-bound clones. */
+    sharesPublisher(other: ProtocolRpcClient): boolean {
+        return (
+            this.#explicitDeployment && #publisher in other && this.#publisher === other.#publisher
+        );
+    }
+
+    /** Public publisher data. The returned event arguments are not receipt evidence. */
+    async getEvents(
+        context: DeploymentContext,
+        request: EventsRequest,
+        options: { signal?: AbortSignal } = {}
+    ): Promise<EventsPage> {
+        this.context(context);
+        const query = { ...request };
+        const params = eventParams(this.deployment, query);
+        const { signal } = options;
+        const raw = await this.rpc("invisi_getEvents", [params], signal);
+        // A custom fetch adapter can resolve even after being asked to abort.
+        if (signal?.aborted) throw new ProtocolRpcError("RPC request aborted", "aborted");
+        return parseEvents(this.deployment, query, raw);
+    }
+
+    /** Follows opaque cursors and yields only complete intervals. A trimmed suffix stays pending. */
+    scanEvents(
+        context: DeploymentContext,
+        range: EventsRange,
+        options: { signal?: AbortSignal } = {}
+    ): AsyncGenerator<EventsInterval> {
+        const scope = { ...context },
+            settings = { ...options };
+        return completeEvents({ ...range }, (request) => this.getEvents(scope, request, settings));
+    }
+
     async getNoteUpdates(context: DeploymentContext, range: ProtocolUpdateRange) {
         return this.noteUpdates(context, range);
     }
@@ -901,11 +985,32 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
         return (await this.getMemberships(context, [input], block))[0]!;
     }
 
+    /** @internal Restrict compact proof reads to the caller's canonical scan block.
+     * Standalone membership queries continue to authenticate the full indexed head.
+     */
+    compactMembershipProvider(): Pick<ProtocolDataProvider, "getMembership" | "getMemberships"> {
+        return {
+            getMembership: async (context, input, block) =>
+                (await this.membershipBatch(context, [input], block, true))[0]!,
+            getMemberships: (context, inputs, block) =>
+                this.membershipBatch(context, inputs, block, true),
+        };
+    }
+
     /** Authenticate a bounded ordered batch using operation-scoped shared chain evidence. */
     async getMemberships(
         context: DeploymentContext,
         inputs: readonly { treeId: bigint; leafIndex: number; commitment: Hex; root?: Hex }[],
         block: CanonicalBlock
+    ): Promise<Membership[]> {
+        return this.membershipBatch(context, inputs, block, false);
+    }
+
+    private async membershipBatch(
+        context: DeploymentContext,
+        inputs: readonly { treeId: bigint; leafIndex: number; commitment: Hex; root?: Hex }[],
+        block: CanonicalBlock,
+        compact: boolean
     ): Promise<Membership[]> {
         this.context(context);
         if (inputs.length > 256) invalid("Membership batch exceeds 256 inputs");
@@ -937,8 +1042,14 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
         }
         if (!requests.length) return [];
         block = structuredClone(block);
-        await this.getIndexedHead(context);
-        const canonical = await this.reader.getBlock(block.number);
+        let head: CanonicalBlock | null = null;
+        if (compact) {
+            head = await this.getCompactHistoryHead(context, block.number);
+            if (!head) return invalid("Compact membership index unavailable");
+        } else await this.getIndexedHead(context);
+        const through = head?.number ?? block.number;
+        const canonical =
+            head?.number === block.number ? head : await this.reader.getBlock(block.number);
         const fence = (value: CanonicalBlock) => {
             if (
                 value.number !== block.number ||
@@ -1000,7 +1111,7 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
                 })
                 .filter(
                     (candidate) =>
-                        candidate.number <= canonical.number &&
+                        candidate.number <= through &&
                         candidate.number >= this.deployment.protocol.fromBlock &&
                         candidate.count > BigInt(tree.highestLeaf) &&
                         (pinnedRoot === undefined || candidate.root === pinnedRoot)
@@ -1040,6 +1151,8 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
                 count > 1n << BigInt(TREE_DEPTH)
             )
                 invalid("Invalid membership leaf count");
+            if (integer(object(anchor.block).number) !== selected.number)
+                invalid("Membership anchor differs from selected root");
             const anchorBlock = await canonicalAnchor(anchor.block);
             const selectedBlock = object(selected.anchor.block);
             if (

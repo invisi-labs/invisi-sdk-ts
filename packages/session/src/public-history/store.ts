@@ -1,3 +1,5 @@
+import { WalletWriteObservation } from "../storage/write-observation";
+import { headerHashes } from "./checkpoints";
 import { mergeCoverage, type CoverageRange } from "./coverage";
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils";
@@ -12,6 +14,8 @@ export interface PublicHistoryScope {
     protocolAddress: Hex;
     runtimeCodeHash: Hex;
     deploymentBlock: bigint;
+    /** Compact discovery has distinct cache records and never certifies receipt evidence. */
+    compact?: true;
 }
 export interface PublicHistoryPage {
     fromBlock: bigint;
@@ -38,6 +42,12 @@ export interface PublicHistorySnapshot {
     coverage?: CoverageRange[];
     indexedHead?: CanonicalBlock;
     knownHead?: CanonicalBlock;
+    /** Highest validated, readable compact endpoint. Never inferred from the live chain tip. */
+    compactTip?: CanonicalBlock;
+    /** Independently verified native finality, bounded by the canonical index. */
+    verifiedFinalized?: CanonicalBlock;
+    /** First height to replay for wallets that were on the preceding generation. */
+    compactRewind?: { from: bigint; anchor?: CanonicalBlock };
     /** Validated contiguous history; retained pages below this point may have been evicted. */
     through?: CanonicalBlock;
     pages: PublicPageReference[];
@@ -64,6 +74,7 @@ export function publicScopeKey(scope: PublicHistoryScope): string {
                         scope.protocolAddress.toLowerCase(),
                         scope.runtimeCodeHash.toLowerCase(),
                         scope.deploymentBlock.toString(),
+                        ...(scope.compact ? ["compact-v1"] : []),
                     ])
                 )
             )
@@ -86,6 +97,12 @@ export const DEFAULT_PUBLIC_HISTORY_RETENTION: Readonly<PublicHistoryRetention> 
 });
 export class PublicHistoryCapacityError extends Error {}
 export class PublicHistoryPageError extends Error {}
+
+/** Shares the wallet's finite final-send observation across cache handles
+ * backed by the same records. Only branch changes invalidate a submission. */
+export function publicRewinds(store: PublicHistoryStore) {
+    return new WalletWriteObservation(store.records, publicScopeKey, "public-history");
+}
 
 /** Public records are separate from wallet ciphertext; adapters must protect their integrity. */
 export class PublicHistoryStore {
@@ -146,6 +163,9 @@ export class PublicHistoryStore {
                 ranges = mergeCoverage(ranges, { fromBlock: page.fromBlock, block: page.block });
             state.coverage = ranges;
         }
+        // Older compact metadata called a readable endpoint "finalizedHead".
+        // It lacked native evidence and must never become a rollback floor.
+        if (scope.compact) delete (state as { finalizedHead?: unknown }).finalizedHead;
         return structuredClone(state);
     }
     async read(reference: PublicPageReference): Promise<PublicHistoryPage> {
@@ -198,37 +218,117 @@ export class PublicHistoryStore {
     async noteHead(
         scope: PublicHistoryScope,
         indexedHead: CanonicalBlock,
-        knownHead: CanonicalBlock
+        knownHead: CanonicalBlock,
+        verifiedFinalized?: CanonicalBlock,
+        generation?: number,
+        expectedRevision?: number
     ) {
         const before = await this.snapshot(scope);
+        if (generation !== undefined && generation !== before.generation)
+            throw Error("public history generation changed");
+        if (expectedRevision !== undefined && expectedRevision !== before.revision)
+            throw Error("public history changed during compact observation");
         if (
+            (!verifiedFinalized || verifiedFinalized.hash === before.verifiedFinalized?.hash) &&
             before.indexedHead?.hash === indexedHead.hash &&
             before.knownHead?.hash === knownHead.hash
         )
             return before;
         return this.update(scope, (state) => {
+            if (generation !== undefined && generation !== state.generation)
+                throw Error("public history generation changed");
+            if (expectedRevision !== undefined && expectedRevision !== state.revision)
+                throw Error("public history changed during compact observation");
+            if (scope.compact) {
+                headerHashes([
+                    state.indexedHead,
+                    state.compactTip,
+                    state.through,
+                    state.verifiedFinalized,
+                    ...(state.coverage ?? []).map((range) => range.block),
+                    indexedHead,
+                    knownHead,
+                    verifiedFinalized,
+                ]);
+            }
+            if (scope.compact && verifiedFinalized) {
+                if (
+                    verifiedFinalized.number > indexedHead.number ||
+                    (verifiedFinalized.number === indexedHead.number &&
+                        verifiedFinalized.hash !== indexedHead.hash) ||
+                    (state.verifiedFinalized?.number === verifiedFinalized.number &&
+                        state.verifiedFinalized.hash !== verifiedFinalized.hash)
+                )
+                    throw Error("Compact finalized checkpoint conflict");
+                if (
+                    !state.verifiedFinalized ||
+                    verifiedFinalized.number > state.verifiedFinalized.number
+                )
+                    state.verifiedFinalized = { ...verifiedFinalized };
+            }
+            // An older replica or late poll cannot lower the authenticated goal.
+            // A proven branch replacement clears both heads in rewind().
+            if (scope.compact && state.indexedHead && state.indexedHead.number > indexedHead.number)
+                return;
             state.indexedHead = { ...indexedHead };
             state.knownHead = { ...knownHead };
+            if (state.compactTip && state.compactTip.number > indexedHead.number)
+                delete state.compactTip;
+        });
+    }
+    /** Bind a verified public or private endpoint without inventing coverage. */
+    async confirmCompactTip(scope: PublicHistoryScope, generation: number, block: CanonicalBlock) {
+        await this.update(scope, (state) => {
+            if (!scope.compact || state.generation !== generation)
+                throw Error("public history generation changed");
+            const highest = state.coverage?.at(-1)?.block;
+            if (
+                (!state.compactTip || state.compactTip.number < block.number) &&
+                (!highest ||
+                    highest.number < block.number ||
+                    (highest.number === block.number && highest.hash === block.hash)) &&
+                state.indexedHead &&
+                state.indexedHead.number >= block.number
+            )
+                state.compactTip = { ...block };
         });
     }
     async append(scope: PublicHistoryScope, input: PublicHistoryPage, generation: number) {
         const page = structuredClone(input);
+        // Compact pages may carry two additional headers for empty endpoints.
+        // Neither a changed endpoint nor any receipt page gets this exemption.
+        let headerLimit = 256;
+        if (scope.compact && page.headers.length > headerLimit) {
+            for (const number of [page.fromBlock, page.block.number])
+                if (!page.logs.some((log) => log.blockNumber === number)) headerLimit++;
+        }
         if (
             page.fromBlock < scope.deploymentBlock ||
-            page.headers.length !== Number(page.block.number - page.fromBlock + 1n) ||
+            (scope.compact
+                ? page.block.number - page.fromBlock >= 1_000_000n ||
+                  page.verifiedPositions.length !== 0 ||
+                  page.receipts.length !== 0 ||
+                  page.headers[0]?.number !== page.fromBlock
+                : page.headers.length !== Number(page.block.number - page.fromBlock + 1n)) ||
             !page.headers.length ||
-            page.headers.length > 256
+            page.headers.length > headerLimit
         )
             throw Error("invalid public history page range");
         for (let i = 0; i < page.headers.length; i++) {
             const h = page.headers[i]!;
             if (
-                h.number !== page.fromBlock + BigInt(i) ||
-                (i > 0 && h.parentHash !== page.headers[i - 1]!.hash)
+                (!scope.compact && h.number !== page.fromBlock + BigInt(i)) ||
+                (i > 0 &&
+                    (h.number <= page.headers[i - 1]!.number ||
+                        (h.number === page.headers[i - 1]!.number + 1n &&
+                            h.parentHash !== page.headers[i - 1]!.hash)))
             )
                 throw Error("noncontiguous public headers");
         }
-        if (page.headers.at(-1)!.hash !== page.block.hash)
+        if (
+            page.headers.at(-1)!.number !== page.block.number ||
+            page.headers.at(-1)!.hash !== page.block.hash
+        )
             throw Error("public history anchor mismatch");
         // Explicit projection prevents accidentally storing account snapshots alongside public data.
         const bytes = serializeRecord({
@@ -261,6 +361,14 @@ export class PublicHistoryStore {
         const result = await this.update(scope, (state) => {
             removed.length = 0;
             if (state.generation !== generation) throw Error("public history generation changed");
+            if (scope.compact)
+                headerHashes([
+                    state.indexedHead,
+                    state.verifiedFinalized,
+                    state.knownHead,
+                    ...(state.coverage ?? []).map((range) => range.block),
+                    ...page.headers,
+                ]);
             const overlaps = state.pages.filter(
                 (p) => p.fromBlock <= page.block.number && p.block.number >= page.fromBlock
             );
@@ -295,6 +403,10 @@ export class PublicHistoryStore {
                 fromBlock: page.fromBlock,
                 block: page.block,
             });
+            // A higher committed interval invalidates an old target even when
+            // the new stream is interrupted before its terminal page.
+            if (state.compactTip && page.block.number > state.compactTip.number)
+                delete state.compactTip;
             const prefix = state.coverage.find(
                 (range) => range.fromBlock === scope.deploymentBlock
             );
@@ -348,7 +460,12 @@ export class PublicHistoryStore {
                 });
         }
     }
-    async rewind(scope: PublicHistoryScope, ancestor: bigint, ancestorBlock?: CanonicalBlock) {
+    async rewind(
+        scope: PublicHistoryScope,
+        ancestor: bigint,
+        ancestorBlock?: CanonicalBlock,
+        expectedRevision?: number
+    ) {
         if (!ancestorBlock && ancestor >= scope.deploymentBlock)
             ancestorBlock = (await this.pageAt(scope, ancestor))?.headers.find(
                 (block) => block.number === ancestor
@@ -357,28 +474,48 @@ export class PublicHistoryStore {
             throw Error("invalid rewind anchor");
         const anchor = ancestorBlock;
         const removed: PublicPageReference[] = [];
-        const result = await this.update(scope, (state) => {
-            removed.length = 0;
-            removed.push(...state.pages.filter((p) => p.block.number > ancestor));
-            state.generation++;
-            const from = ancestor + 1n;
-            state.reorgFrom =
-                state.reorgFrom === undefined || from < state.reorgFrom ? from : state.reorgFrom;
-            state.pages = state.pages.filter((p) => p.block.number <= ancestor);
-            const ranges = (state.coverage ?? []).filter((range) => range.block.number <= ancestor);
-            const overlap = (state.coverage ?? []).find(
-                (range) => range.fromBlock <= ancestor && range.block.number > ancestor
-            );
-            state.coverage =
-                overlap && anchor
-                    ? mergeCoverage(ranges, { fromBlock: overlap.fromBlock, block: anchor })
-                    : ranges;
-            const prefix = state.coverage.find(
-                (range) => range.fromBlock === scope.deploymentBlock
-            );
-            if (prefix) state.through = prefix.block;
-            else delete state.through;
-        });
+        const result = await publicRewinds(this).write(scope, () =>
+            this.update(scope, (state) => {
+                if (expectedRevision !== undefined && expectedRevision !== state.revision)
+                    throw Error("public history changed during fork recovery");
+                if (
+                    scope.compact &&
+                    state.verifiedFinalized &&
+                    state.verifiedFinalized.number > ancestor
+                )
+                    throw Error("Cannot rewind through a verified finalized checkpoint");
+                removed.length = 0;
+                removed.push(...state.pages.filter((p) => p.block.number > ancestor));
+                state.generation++;
+                delete state.compactTip;
+                const from = ancestor + 1n;
+                if (scope.compact) {
+                    state.compactRewind = { from, ...(anchor ? { anchor } : {}) };
+                    delete state.indexedHead;
+                    delete state.knownHead;
+                }
+                state.reorgFrom =
+                    state.reorgFrom === undefined || from < state.reorgFrom
+                        ? from
+                        : state.reorgFrom;
+                state.pages = state.pages.filter((p) => p.block.number <= ancestor);
+                const ranges = (state.coverage ?? []).filter(
+                    (range) => range.block.number <= ancestor
+                );
+                const overlap = (state.coverage ?? []).find(
+                    (range) => range.fromBlock <= ancestor && range.block.number > ancestor
+                );
+                state.coverage =
+                    overlap && anchor
+                        ? mergeCoverage(ranges, { fromBlock: overlap.fromBlock, block: anchor })
+                        : ranges;
+                const prefix = state.coverage.find(
+                    (range) => range.fromBlock === scope.deploymentBlock
+                );
+                if (prefix) state.through = prefix.block;
+                else delete state.through;
+            })
+        );
         await this.removePages(scope, removed);
         return result;
     }

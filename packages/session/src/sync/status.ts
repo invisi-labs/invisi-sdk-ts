@@ -1,8 +1,9 @@
 import type { CanonicalBlock } from "@invisi-labs/protocol";
 import type { Hex } from "@invisi-labs/protocol/contracts";
-import type { WalletState } from "../storage/state";
+import { walletRequiresResync, type WalletState } from "../storage/state";
 import type { PublicHistoryScope, PublicHistorySnapshot } from "../public-history/store";
 import { accountCoverage, firstScanRange } from "../public-history/scan-order";
+import { compactSpan } from "../public-history/compact";
 export function missingRanges(
     ranges: ReturnType<typeof accountCoverage>,
     from: bigint,
@@ -41,69 +42,102 @@ function blockProgress(ranges: ReturnType<typeof accountCoverage>, from: bigint,
         unit: "blocks" as const,
     };
 }
+function needsBranchCheck(state: WalletState, compactGeneration?: number) {
+    return (
+        walletRequiresResync(state) ||
+        (compactGeneration !== undefined &&
+            state.publicHistoryGeneration !== undefined &&
+            state.publicHistoryGeneration !== compactGeneration)
+    );
+}
 export function scanStatus(
     state: WalletState,
     history: PublicHistorySnapshot,
     scope: PublicHistoryScope
 ) {
-    const ranges = state.invalidated ? [] : accountCoverage(state, scope.deploymentBlock),
-        indexed = history.indexedHead ?? history.coverage?.at(-1)?.block ?? history.through;
-    const knownHead = history.knownHead ?? indexed;
+    const invalidated = needsBranchCheck(state, scope.compact ? history.generation : undefined);
+    const ranges = invalidated ? [] : accountCoverage(state, scope.deploymentBlock);
+    const accountTarget = !invalidated ? state.compactIndexedHead : undefined;
+    const publicTarget =
+        history.indexedHead ??
+        (scope.compact ? undefined : (history.coverage?.at(-1)?.block ?? history.through));
+    const indexed =
+        accountTarget && (!publicTarget || accountTarget.number > publicTarget.number)
+            ? accountTarget
+            : publicTarget;
+    const knownHead =
+        (scope.compact || accountTarget) &&
+        indexed &&
+        (!history.knownHead || indexed.number > history.knownHead.number)
+            ? indexed
+            : (history.knownHead ?? indexed);
     const chainHeight = knownHead?.number ?? null,
         indexedHeight = indexed?.number ?? null,
         maxScanned = ranges.at(-1)?.block;
     const unresolvedCount =
         state.unresolvedDeliveryCount ?? Object.keys(state.unresolvedDeliveries ?? {}).length;
-    const fully = state.invalidated ? null : (state.discoveryThrough ?? null);
-    const scanComplete =
-        !state.invalidated &&
-        knownHead !== undefined &&
-        fully?.number === knownHead.number &&
-        fully.hash === knownHead.hash;
-    const isSynced = scanComplete && state.creditReplayFrom === undefined;
-    const boundary =
-        state.recoveryBoundary ??
-        (indexedHeight === null
-            ? scope.deploymentBlock
-            : (firstScanRange(
-                  state,
-                  history,
-                  scope.deploymentBlock,
-                  scope.deploymentBlock,
-                  indexedHeight,
-                  100
-              )?.fromBlock ?? (fully ? fully.number + 1n : scope.deploymentBlock)));
+    const fully = invalidated ? null : (state.discoveryThrough ?? null);
+    // A completed page establishes coverage only. A stale or clipped endpoint
+    // must never suppress newer indexed heights from the next scan.
+    const target = scope.compact ? indexed : knownHead;
+    const scanHeight = indexedHeight;
+    const progressHeight = scope.compact ? scanHeight : chainHeight;
     const gaps =
-        chainHeight === null ? [] : missingRanges(ranges, scope.deploymentBlock, chainHeight);
+        progressHeight === null ? [] : missingRanges(ranges, scope.deploymentBlock, progressHeight);
+    const scanComplete =
+        !invalidated &&
+        target !== undefined &&
+        fully?.number === target.number &&
+        fully.hash === target.hash &&
+        (!scope.compact || gaps.length === 0);
+    const isSynced = scanComplete && state.creditReplayFrom === undefined;
     const first =
-        indexedHeight === null
+        scanHeight === null
             ? undefined
             : firstScanRange(
                   state,
                   history,
                   scope.deploymentBlock,
                   scope.deploymentBlock,
-                  indexedHeight,
-                  100
+                  scanHeight,
+                  100,
+                  !!scope.compact && invalidated,
+                  !!scope.compact
               );
+    // Suggestions describe whole gaps. Before the first commit, only the
+    // first RPC window of a backward gap belongs to recent discovery.
+    const saved = scope.compact && invalidated ? undefined : state.recoveryBoundary;
+    let boundary =
+        saved ??
+        first?.fromBlock ??
+        (scanHeight !== null && fully ? fully.number + 1n : scope.deploymentBlock);
+    if (
+        scope.compact &&
+        saved === undefined &&
+        first?.direction === "backward" &&
+        first.toBlock - boundary >= compactSpan
+    )
+        boundary = first.toBlock - compactSpan + 1n;
+    if (scope.compact && boundary < scope.deploymentBlock) boundary = scope.deploymentBlock;
+    if (scope.compact && scanHeight !== null && boundary > scanHeight + 1n)
+        boundary = scanHeight + 1n;
     const suggestions: { fromBlock: bigint; toBlock: bigint; direction: "forward" | "backward" }[] =
         [];
     if (first?.direction === "forward")
         suggestions.push({
             fromBlock: first.fromBlock,
-            toBlock: indexedHeight!,
+            toBlock: scanHeight!,
             direction: "forward",
         });
-    const olderTo = first?.direction === "forward" ? first.fromBlock - 1n : indexedHeight;
+    const olderTo = first?.direction === "forward" ? first.fromBlock - 1n : scanHeight;
     if (olderTo !== null)
         for (const gap of missingRanges(ranges, scope.deploymentBlock, olderTo).reverse())
             suggestions.push({ ...gap, direction: "backward" });
-    const nextAction = state.invalidated
+    const nextAction = invalidated
         ? "rebuild"
-        : indexedHeight === null
+        : scanHeight === null
           ? "discover-head"
-          : indexedHeight !== null &&
-              (maxScanned?.number ?? scope.deploymentBlock - 1n) < indexedHeight
+          : (maxScanned?.number ?? scope.deploymentBlock - 1n) < scanHeight
             ? "update-head"
             : suggestions.length
               ? "recover-history"
@@ -120,11 +154,14 @@ export function scanStatus(
         unresolvedCount,
         assetCompleteness:
             isSynced && !unresolvedCount ? ("complete" as const) : ("unknown" as const),
-        invalidated: !!state.invalidated,
+        invalidated,
         recoveryStartHeight: scope.deploymentBlock,
         recoveryBoundary: boundary,
         chainHeight,
         indexedHeight,
+        ...(scope.compact
+            ? { finalizedHeight: invalidated ? null : (history.verifiedFinalized?.number ?? null) }
+            : {}),
         maxScannedHeight: maxScanned?.number ?? null,
         fullyScannedHeight: fully?.number ?? null,
         scanComplete,
@@ -134,12 +171,12 @@ export function scanStatus(
         nextAction,
         creditRecoveryPending: state.creditReplayFrom !== undefined,
         progress:
-            chainHeight === null
+            progressHeight === null
                 ? null
                 : {
-                      recent: blockProgress(ranges, boundary, chainHeight),
+                      recent: blockProgress(ranges, boundary, progressHeight),
                       recovery: blockProgress(ranges, scope.deploymentBlock, boundary - 1n),
-                      overall: blockProgress(ranges, scope.deploymentBlock, chainHeight),
+                      overall: blockProgress(ranges, scope.deploymentBlock, progressHeight),
                   },
     };
 }
@@ -147,8 +184,10 @@ export function scanStatus(
 export function fundsStatus(
     state: WalletState,
     token: Hex,
-    head?: import("../storage/state").Checkpoint
+    head?: import("../storage/state").Checkpoint,
+    compactGeneration?: number
 ) {
+    const invalidated = needsBranchCheck(state, compactGeneration);
     let spendableKnown = 0n,
         reservedKnown = 0n;
     let checkedThrough: import("../storage/state").Checkpoint | null = null;
@@ -163,7 +202,7 @@ export function fundsStatus(
                 record.checkedThrough.hash !== head.hash)
         )
             continue;
-        if (state.invalidated) continue;
+        if (invalidated) continue;
         spendableKnown += record.note.amount;
         if (!checkedThrough || record.checkedThrough.number < checkedThrough.number)
             checkedThrough = { ...record.checkedThrough };
@@ -173,9 +212,9 @@ export function fundsStatus(
         spendableKnown,
         reservedKnown,
         checkedThrough,
-        areFundsSpendable: !state.invalidated && spendableKnown > 0n,
+        areFundsSpendable: !invalidated && spendableKnown > 0n,
         requiresPreparationValidation: true as const,
-        invalidated: !!state.invalidated,
+        invalidated,
     };
 }
 

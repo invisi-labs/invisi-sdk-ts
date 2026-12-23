@@ -1,3 +1,4 @@
+import { compactObservation, CompactHistoryPendingError, type CompactHeads } from "./compact";
 import type { WalletState, WalletScope, WalletStore } from "../storage/state";
 import { highestGap, type CoverageRange } from "./coverage";
 import { PublicHistory, type AcquiredHistoryPage, type PublicSyncOptions } from "./history";
@@ -18,11 +19,20 @@ export function firstScanRange(
     lower: bigint,
     target: bigint,
     size: number,
-    reset = false
+    reset = false,
+    compact = false
 ): { fromBlock: bigint; toBlock: bigint; direction: "forward" | "backward" } | undefined {
     if (lower > target) return undefined;
     const ranges = reset ? [] : accountCoverage(state, deployment),
         highest = ranges.at(-1)?.block.number;
+    if (compact) {
+        if (highest !== undefined && highest < target) {
+            const fromBlock = highest + 1n > lower ? highest + 1n : lower;
+            return { fromBlock, toBlock: target, direction: "forward" };
+        }
+        const gap = highestGap(ranges, lower, target);
+        return gap ? { ...gap, direction: "backward" } : undefined;
+    }
     if (highest !== undefined && highest >= target) {
         const gap = highestGap(ranges, lower, target);
         if (!gap) return undefined;
@@ -51,6 +61,7 @@ export async function* priorityPages(
     settings: {
         lower: bigint;
         target: bigint;
+        observation?: CompactHeads;
         size: number;
         reset?: boolean;
         offline?: boolean;
@@ -68,15 +79,44 @@ export async function* priorityPages(
         settings.lower,
         settings.target,
         settings.size,
-        !!settings.reset
+        !!settings.reset,
+        history.source === "compact"
     );
     const refill = settings.offline
         ? undefined
         : {
               pageSize: settings.size,
+              ...(settings.observation ? { [compactObservation]: settings.observation } : {}),
               ...(settings.signal ? { signal: settings.signal } : {}),
               ...(settings.onProgress ? { onProgress: settings.onProgress } : {}),
           };
+    if (history.source === "compact") {
+        // Visit each outstanding interval once. A clipped or still-unindexed
+        // suffix is retried only by a subsequent scan, with no cursor.
+        let range = initial;
+        while (range) {
+            const { fromBlock, toBlock, direction } = range;
+            const pages =
+                direction === "forward"
+                    ? history.pages(fromBlock, toBlock, refill, staged)
+                    : history.pagesReverse(fromBlock, toBlock, refill, staged);
+            let processed = false;
+            for await (const page of pages) {
+                yield { page, direction };
+                processed = true;
+            }
+            if (!processed && settings.reset) throw new CompactHistoryPendingError();
+            staged = undefined;
+            const state = await store.readSnapshot(scope);
+            const gap = highestGap(
+                accountCoverage(state, history.scope.deploymentBlock),
+                settings.lower,
+                fromBlock - 1n
+            );
+            range = gap ? { ...gap, direction: "backward" } : undefined;
+        }
+        return;
+    }
     if (initial?.direction === "forward") {
         for await (const page of history.pages(initial.fromBlock, settings.target, refill, staged))
             yield { page, direction: "forward" as const };

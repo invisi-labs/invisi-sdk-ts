@@ -143,3 +143,25 @@ it("rejects a used earlier root anchor changing while the requested block stays 
     );
     await expect(client.getMemberships(context, f.inputs, block)).rejects.toThrow(/canonical/);
 });
+
+it("keeps compact membership bound to the canonical scan block, proof and selected root", async () => {
+    const f = await fixture();
+    const future = { ...wireBlock, number: 11, hash: h(11), parentHash: h(10) };
+    const { client, reader } = setup((method, params) =>
+        method === "invisi_getStatus"
+            ? { ...status(), indexedHead: future }
+            : method === "invisi_getRoots"
+              ? [f.anchor]
+              : f.proofs[Number(params[1])]
+    );
+    const scoped = client.compactMembershipProvider();
+    const get = (pin = block) => scoped.getMembership(context, f.inputs[0]!, pin);
+    await expect(get({ ...block, hash: h(8) })).rejects.toThrow(/canonical/);
+    const proof = f.proofs[0]!;
+    proof.anchor = { ...f.anchor, block: future };
+    await expect(get()).rejects.toThrow(/anchor differs/);
+    proof.anchor = f.anchor;
+    proof.siblings[0] = h(8);
+    await expect(get()).rejects.toThrow(/proof root/);
+    expect(reader.getBlock.mock.calls.every(([n]) => n <= block.number)).toBe(true);
+});

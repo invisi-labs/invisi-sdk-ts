@@ -1,5 +1,5 @@
 import { type AuthorizedStatement } from "@invisi-labs/primitives";
-import type { OperationRecord, OperationStatus } from "../storage/state";
+import { walletRequiresResync, type OperationRecord, type OperationStatus } from "../storage/state";
 import type { OperationRuntime, SavedOperation } from "./operation-types";
 function check(ok: unknown, message: string): asserts ok {
     if (!ok) {
@@ -36,7 +36,7 @@ export async function runOperationStage(
     const { store, scope } = runtime;
     const token = crypto.randomUUID();
     const saved = await store.transaction(scope, (state) => {
-        check(!state.invalidated, "wallet requires canonical resync");
+        check(!walletRequiresResync(state), "wallet requires canonical resync");
         const record = state.operations[snapshot.plan.id];
         const current = currentOperation(record, snapshot.generation);
         check(allowed.includes(record!.status), `invalid operation stage for ${stage}`);
@@ -49,7 +49,7 @@ export async function runOperationStage(
         signal?.throwIfAborted();
         await store.transaction(scope, (state) => {
             signal?.throwIfAborted();
-            check(!state.invalidated, "wallet invalidated during operation");
+            check(!walletRequiresResync(state), "wallet invalidated during operation");
             const record = state.operations[snapshot.plan.id];
             const current = record?.payload as SavedOperation;
             check(

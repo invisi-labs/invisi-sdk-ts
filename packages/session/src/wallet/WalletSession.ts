@@ -3,7 +3,7 @@ import { importSessionNotes } from "./collection";
 import type { NoteInput } from "@invisi-labs/sdk";
 import { scanStatus, fundsStatus } from "../sync/status";
 import { PublicHistory, historyScope, type PublicSyncOptions } from "../public-history/history";
-import { PublicHistoryStore, publicScopeKey } from "../public-history/store";
+import { PublicHistoryStore, publicScopeKey, publicRewinds } from "../public-history/store";
 import { MemoryAtomicRecords } from "../storage/store";
 import { withObservedWrites } from "../storage/write-observation";
 import {
@@ -34,19 +34,25 @@ import type { Protocol } from "@invisi-labs/rpc";
 import type { TransactionCall } from "@invisi-labs/protocol";
 import { TransactionPreparation } from "@invisi-labs/sdk/session-support";
 import { Operation } from "../operations/Operation";
+import {
+    checkSubmissionBranch,
+    submissionCheckpoint,
+    SubmissionBranchChanged,
+} from "../operations/submission-branch";
 import type {
     RevokeCreditPreparation,
     CreateCreditPreparation,
     DrawCreditPreparation,
     OperationPlan,
     OperationRuntime,
+    SavedOperation,
     ShieldPreparation,
     UpdateCreditPreparation,
     TransferPreparation,
     WalletSessionInfrastructure,
     WalletSessionOptions,
 } from "../operations/operation-types";
-import { walletBalance, type WalletScope } from "../storage/state";
+import { walletBalance, walletRequiresResync, type WalletScope } from "../storage/state";
 import { scopeKey } from "../storage/store";
 import { type RefreshOptions } from "../sync/refresh";
 
@@ -91,7 +97,7 @@ export class WalletSession {
         const store = this.#options.store;
         if (!store || !this.#history) return undefined;
         const state = await fenceHistory(this.publicHistory, store, this.scope, true);
-        if (state.invalidated) return undefined;
+        if (walletRequiresResync(state)) return undefined;
         const snapshot = state.preparationSnapshot;
         if (!snapshot) return undefined;
         if (
@@ -143,7 +149,11 @@ export class WalletSession {
         });
         let history = publicHistory;
         const key = publicScopeKey(historyScope(options.protocol));
-        if (history && history.key !== key) throw Error("public history deployment mismatch");
+        if (
+            history &&
+            history.key !== publicScopeKey(historyScope(options.protocol, history.source))
+        )
+            throw Error("public history deployment mismatch");
         if (!history && options.chainReader && options.protocolRpc) {
             let deployments = sharedHistory.get(invisi);
             if (!deployments) {
@@ -178,8 +188,11 @@ export class WalletSession {
                                   : store.readSnapshot(scope),
                           ...(store.restoreReorgedOperations
                               ? {
-                                    restoreReorgedOperations: (scope: WalletScope, from: bigint) =>
-                                        store.restoreReorgedOperations!(scope, from),
+                                    restoreReorgedOperations: (
+                                        scope: WalletScope,
+                                        from: bigint,
+                                        generation?: number
+                                    ) => store.restoreReorgedOperations!(scope, from, generation),
                                 }
                               : {}),
                           ...(store.readSummary
@@ -256,30 +269,116 @@ export class WalletSession {
             if ((await signer.provider.getNetwork()).chainId !== this.protocol.context.chainId) {
                 throw new Error("signer-provider session chain mismatch");
             }
-            if (operation) {
-                if (!this.#options.store) throw new MissingCapabilityError("wallet store");
-                const state = await this.#options.store.readSnapshot(this.scope);
-                if (!state.operations[operation.id])
-                    throw new Error("operation does not belong to this wallet session");
-            }
-            if (operation) await operation.validateSubmission();
-            const call = operation ? await operation.exportTransaction() : plain!;
-            const transaction = await signer.sendTransaction({
-                ...overrides,
-                to: call.to,
-                data: call.data,
-                value: call.value,
-                chainId: this.protocol.context.chainId,
+            const send = (call: TransactionCall) =>
+                signer.sendTransaction({
+                    ...overrides,
+                    to: call.to,
+                    data: call.data,
+                    value: call.value,
+                    chainId: this.protocol.context.chainId,
+                });
+            if (!operation) return await send(plain!);
+            const store = this.#options.store;
+            if (!store) throw new MissingCapabilityError("wallet store");
+            const initial = await store.readSnapshot(this.scope);
+            const original = initial.operations[operation.id];
+            if (!original) throw Error("operation does not belong to this wallet session");
+            const saved = original.payload as SavedOperation;
+            if (
+                original.status !== "ready" ||
+                original.transactionHash ||
+                saved.broadcasterAttempted
+            )
+                throw Error("operation is not ready; reconcile the original payment");
+            await operation.validateSubmission();
+            const call = await operation.exportTransaction();
+            const runtime = this.runtime(saved.plan.context.tokenAddress);
+            // The export owns exactly one journal write. Claim the signer handoff
+            // before it can race another session or lose a provider response.
+            const revision = await store.transaction(this.scope, (state) => {
+                const record = state.operations[operation.id];
+                const active = record?.payload as SavedOperation | undefined;
+                if (
+                    state.revision !== initial.revision + 1 ||
+                    walletRequiresResync(state) ||
+                    record?.status !== "ready" ||
+                    record.transactionHash ||
+                    !active?.externalized ||
+                    active.generation !== saved.generation ||
+                    active.broadcasterAttempted ||
+                    active.call?.data !== call.data ||
+                    active.call.to !== call.to ||
+                    active.call.value !== call.value ||
+                    record.inputs.some((key) => state.reservations[key] !== operation.id)
+                )
+                    throw Error("wallet changed during signer handoff");
+                const checkpoint = submissionCheckpoint(runtime, state, active);
+                if (checkpoint) record.submissionCheckpoint ??= checkpoint;
+                record.status = "uncertain";
+                return state.revision + 1;
             });
-            if (operation) {
-                try {
-                    await operation.trackTransaction(transaction.hash);
-                } catch (cause) {
-                    throw new Error(
-                        `Transaction ${transaction.hash} was sent but its operation association could not be saved; resume and reconcile this hash`,
-                        { cause }
-                    );
-                }
+            let writes: ReturnType<NonNullable<typeof store.observeWrites>> | undefined;
+            const history = this.#history;
+            let rewinds: ReturnType<NonNullable<typeof store.observeWrites>> | undefined;
+            try {
+                writes = store.observeWrites?.(this.scope);
+                if (history)
+                    rewinds = publicRewinds(history.options.store).observeWrites(history.scope);
+                const state = await store.readSnapshot(this.scope);
+                const record = state.operations[operation.id];
+                if (
+                    state.revision !== revision ||
+                    walletRequiresResync(state) ||
+                    record?.status !== "uncertain" ||
+                    record.transactionHash ||
+                    record.inputs.some((key) => state.reservations[key] !== operation.id)
+                )
+                    throw Error("wallet changed during signer handoff");
+                await checkSubmissionBranch(runtime, state, record, saved, true);
+                if ((await signer.provider.getNetwork()).chainId !== this.protocol.context.chainId)
+                    throw Error("signer-provider session chain mismatch");
+                rewinds?.assertCurrent();
+                writes?.assertCurrent();
+            } catch (error) {
+                // No signer has received the call. Undo only this worker's
+                // claim, keeping a changed branch reserved for reconciliation.
+                await store.transaction(this.scope, (state) => {
+                    const record = state.operations[operation.id];
+                    const current = record?.payload as SavedOperation | undefined;
+                    if (
+                        record?.status !== "uncertain" ||
+                        record.transactionHash ||
+                        !current?.externalized ||
+                        current.generation !== saved.generation ||
+                        current.claim ||
+                        current.broadcasterAttempted ||
+                        record.inputs.some((key) => state.reservations[key] !== operation.id)
+                    )
+                        return;
+                    if (walletRequiresResync(state) || error instanceof SubmissionBranchChanged) {
+                        record.status = "reorged";
+                        return;
+                    }
+                    record.status = "ready";
+                    if (saved.externalized === undefined) delete current.externalized;
+                    else current.externalized = saved.externalized;
+                    if (!original.submissionCheckpoint) delete record.submissionCheckpoint;
+                });
+                throw error;
+            } finally {
+                rewinds?.close();
+                writes?.close();
+            }
+            // A synchronous signer error can also conceal a broadcast. Never
+            // undo the claim once control passes to the injected signer.
+            const transaction = await send(call);
+            try {
+                await operation.trackTransaction(transaction.hash);
+            } catch (cause) {
+                throw new Error(
+                    `Transaction ${transaction.hash} was sent but its operation association could not be saved; resume and reconcile this hash`,
+                    { cause }
+                );
             }
             return transaction;
         } finally {
@@ -298,6 +397,7 @@ export class WalletSession {
         return {
             options: {
                 ...options,
+                ...(this.#history ? { publicHistory: this.#history } : {}),
                 protocol: creditRevocation
                     ? options.protocol.forCreditRevocation(tokenAddress)
                     : options.protocol.forToken(tokenAddress),
@@ -401,13 +501,13 @@ export class WalletSession {
                 items.push({
                     entry,
                     archived: item.archived,
-                    canonical: summary.invalidated ? "unknown" : item.canonical,
+                    canonical: walletRequiresResync(summary) ? "unknown" : item.canonical,
                 });
         }
         return {
             revision: page.revision,
             checkedThrough: summary.discoveryThrough ?? null,
-            invalidated: !!summary.invalidated,
+            invalidated: walletRequiresResync(summary),
             items,
             ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
         };
@@ -424,13 +524,13 @@ export class WalletSession {
 
     /** Stage indexed pages; inject App decryption to validate and atomically commit state. */
     async refresh(options: RefreshOptions = {}) {
+        const request = { ...options };
         await this.ready();
         const provider = this.#options.protocolRpc;
         const reader = this.#options.chainReader;
         if (!reader) throw new MissingCapabilityError("chain reader");
         if (!provider) throw new MissingCapabilityError("Protocol RPC");
         if (!this.#options.store) throw new MissingCapabilityError("wallet store");
-        const request = { ...options };
         const task = this.#refreshQueue.then(() =>
             prepareWalletRefresh(this.#options, this.scope, request, this.publicHistory)
         );
@@ -456,8 +556,10 @@ export class WalletSession {
         return result;
     }
     scanHistory(decryptor: DeliveryDecryptor, options: AccountScanOptions = {}) {
+        // The caller may reuse the options object while this job is waiting or in progress.
+        const request = { ...options };
         return this.queueScan(() =>
-            scanAccount(this.publicHistory, this.#options, this.scope, decryptor, options)
+            scanAccount(this.publicHistory, this.#options, this.scope, decryptor, request)
         );
     }
     async getScanStatus() {
@@ -477,15 +579,17 @@ export class WalletSession {
         return fundsStatus(
             state,
             getAddress(tokenAddress) as Hex,
-            history.knownHead ?? history.indexedHead ?? history.coverage?.at(-1)?.block
+            history.knownHead ?? history.indexedHead ?? history.coverage?.at(-1)?.block,
+            this.publicHistory.scope.compact ? history.generation : undefined
         );
     }
     retryUnresolved(
         decryptor: DeliveryDecryptor,
         options: Omit<AccountScanOptions, "fromBlock" | "toBlock" | "reset"> = {}
     ) {
+        const request = { ...options };
         return this.queueScan(() =>
-            retryUnresolved(this.publicHistory, this.#options, this.scope, decryptor, options)
+            retryUnresolved(this.publicHistory, this.#options, this.scope, decryptor, request)
         );
     }
     async refreshState(
@@ -497,6 +601,7 @@ export class WalletSession {
         } = {}
     ) {
         if (!this.#options.store) throw new MissingCapabilityError("wallet store");
+        const { inventoryOnly, signal, onProgress } = options;
         const publicState = await this.publicHistory.snapshot();
         const target =
             publicState.knownHead ??
@@ -513,17 +618,23 @@ export class WalletSession {
                     throw Error("state refresh must not decrypt");
                 },
             },
-            { ...options, fromBlock: target.number + 1n, toBlock: target.number }
+            {
+                ...(inventoryOnly ? { inventoryOnly } : {}),
+                ...(signal ? { signal } : {}),
+                ...(onProgress ? { onProgress } : {}),
+                fromBlock: target.number + 1n,
+                toBlock: target.number,
+            }
         );
         const state = await this.#options.store!.readSnapshot(this.scope);
         for (const record of Object.values(state.operations)) {
-            options.signal?.throwIfAborted();
+            signal?.throwIfAborted();
             if (
                 record.payload &&
                 record.transactionHash &&
                 ["submitted", "uncertain", "reorged"].includes(record.status)
             )
-                await (await this.resume(record.id)).reconcile(options);
+                await (await this.resume(record.id)).reconcile(signal ? { signal } : {});
         }
         return result;
     }

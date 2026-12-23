@@ -7,19 +7,19 @@ interface WriteWindow {
 }
 
 // Store handles sharing a backend in this JS context observe one another. Entries
-// exist only while a transaction or a finite first-send observer is active.
+// exist only while a writer or a finite submission observer is active.
 const walletWriteWindows = new WeakMap<object, Map<string, WriteWindow>>();
-export class WalletWriteObservation {
+export class WalletWriteObservation<Scope = WalletScope> {
     readonly #writeWindows: Map<string, WriteWindow>;
     constructor(
         owner: object,
-        private readonly keyOf: (scope: WalletScope) => string,
+        private readonly keyOf: (scope: Scope) => string,
         private readonly namespace = ""
     ) {
         this.#writeWindows = walletWriteWindows.get(owner) ?? new Map();
         walletWriteWindows.set(owner, this.#writeWindows);
     }
-    #writeWindow(scope: WalletScope) {
+    #writeWindow(scope: Scope) {
         const key = this.namespace + ":" + this.keyOf(scope);
         const window = this.#writeWindows.get(key) ?? { writers: 0, observers: 0, epoch: {} };
         this.#writeWindows.set(key, window);
@@ -30,7 +30,7 @@ export class WalletWriteObservation {
             },
         };
     }
-    observeWrites(scope: WalletScope) {
+    observeWrites(scope: Scope) {
         const { window, release } = this.#writeWindow(scope);
         const epoch = window.epoch;
         if (window.writers) throw Error("wallet write in progress during submission");
@@ -49,7 +49,7 @@ export class WalletWriteObservation {
             },
         };
     }
-    async write<T>(scope: WalletScope, work: () => Promise<T>): Promise<T> {
+    async write<T>(scope: Scope, work: () => Promise<T>): Promise<T> {
         const { window, release } = this.#writeWindow(scope);
         window.epoch = {};
         window.writers++;
@@ -80,8 +80,14 @@ export function withObservedWrites(
         ...(store.readRecords ? { readRecords: store.readRecords.bind(store) } : {}),
         ...(store.restoreReorgedOperations
             ? {
-                  restoreReorgedOperations: (scope: WalletScope, from: bigint) =>
-                      writes.write(scope, () => store.restoreReorgedOperations!(scope, from)),
+                  restoreReorgedOperations: (
+                      scope: WalletScope,
+                      from: bigint,
+                      generation?: number
+                  ) =>
+                      writes.write(scope, () =>
+                          store.restoreReorgedOperations!(scope, from, generation)
+                      ),
               }
             : {}),
         transaction: (scope, action) => writes.write(scope, () => store.transaction(scope, action)),

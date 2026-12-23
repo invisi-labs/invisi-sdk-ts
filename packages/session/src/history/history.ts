@@ -1,7 +1,13 @@
 import type { Hex } from "@invisi-labs/protocol/contracts";
 import type { SavedOperation } from "@invisi-labs/sdk/session-support";
 import { operationPreview } from "@invisi-labs/sdk/session-support";
-import type { Checkpoint, ReceiptPosition, SpentState, WalletState } from "../storage/state";
+import {
+    walletRequiresResync,
+    type Checkpoint,
+    type ReceiptPosition,
+    type SpentState,
+    type WalletState,
+} from "../storage/state";
 
 /** Private application data. Never send this view to public analytics. */
 export interface OutgoingHistoryEntry extends Omit<ReturnType<typeof operationPreview>, "outputs"> {
@@ -94,7 +100,7 @@ export function walletHistory(state: WalletState, options: HistoryOptions = {}):
     return structuredClone({
         revision: state.revision,
         checkedThrough: state.discoveryThrough ?? null,
-        invalidated: !!state.invalidated,
+        invalidated: walletRequiresResync(state),
         outgoing,
         incoming,
     });

@@ -43,6 +43,10 @@ export interface ApplyPageOptions {
     creditReplayComplete?: boolean;
     creditReplayRevision?: number;
     historyGeneration?: number;
+    compactHistory?: boolean;
+    compactFinalized?: import("../storage/state").Checkpoint;
+    compactIndexedHead?: import("../storage/state").Checkpoint;
+    compactRebuildCheckpoint?: import("../storage/state").Checkpoint;
     beforeCommit?: () => Promise<void>;
 }
 const check: (value: unknown, message: string) => asserts value = (value, message) => {
@@ -66,13 +70,13 @@ async function bounded<T, R>(items: readonly T[], work: (item: T) => Promise<R>)
 /** Authenticates indexed candidates before updating private wallet state. */
 export class WalletUpdater extends InventoryProcessor {
     readonly #options: InventoryOptions & {
-        protocolRpc: ProtocolDataProvider;
+        protocolRpc: Pick<ProtocolDataProvider, "getMembership">;
         preparationCapture?: PreparationCapture;
     };
 
     constructor(
         options: InventoryOptions & {
-            protocolRpc: ProtocolDataProvider;
+            protocolRpc: Pick<ProtocolDataProvider, "getMembership">;
             preparationCapture?: PreparationCapture;
         }
     ) {
@@ -120,7 +124,13 @@ export class WalletUpdater extends InventoryProcessor {
             if (!reset) {
                 for (const cursor of [base.observedThrough]) {
                     if (!cursor) continue;
-                    if ((await reader.getBlock(cursor.number)).hash !== cursor.hash)
+                    const next = cachedPage?.headers[0];
+                    const attached =
+                        options.refreshState === false &&
+                        options.compactHistory &&
+                        next?.number === cursor.number + 1n &&
+                        next.parentHash === cursor.hash;
+                    if (!attached && (await reader.getBlock(cursor.number)).hash !== cursor.hash)
                         throw new CanonicalConflict("Canonical history changed after a reorg");
                     check(
                         !!cachedPage || cursor.number <= batch.block.number,
@@ -171,7 +181,8 @@ export class WalletUpdater extends InventoryProcessor {
                       ? 1
                       : a.logIndex! - b.logIndex!
             );
-            // Positions come from independently obtained canonical receipts, not service metadata.
+            // Positions are reconstructed from insertion events. Compact source
+            // metadata alone can never stand in for an authenticated membership.
             const leaves = new Map<string, bigint>();
             for (const event of logs) {
                 if (event.eventName !== "CommitmentsInserted") continue;
@@ -239,12 +250,20 @@ export class WalletUpdater extends InventoryProcessor {
             for (const record of [...notes, ...credits]) {
                 signal?.throwIfAborted();
                 if (
+                    !options.compactHistory &&
                     cachedPage?.verifiedPositions.includes(
                         historyPosition(record.treeId, record.leafIndex, record.commitment)
                     )
                 )
                     continue;
-                const proof = await this.#options.protocolRpc.getMembership(context, record, block);
+                // A historical compact page may predate every retained root. Authenticate
+                // the leaf at the canonical observation, without moving discovery forward.
+                const anchor = options.compactHistory ? observation : block;
+                const proof = await this.#options.protocolRpc.getMembership(
+                    context,
+                    record,
+                    anchor
+                );
                 const tokenAddress =
                     "note" in record ? record.note.tokenAddress : record.state.note.tokenAddress;
                 await verifyMembership(
@@ -253,7 +272,7 @@ export class WalletUpdater extends InventoryProcessor {
                         ...context,
                         tokenAddress: `0x${tokenAddress.toString(16).padStart(40, "0")}`,
                     },
-                    block,
+                    anchor,
                     record,
                     proof
                 );
@@ -365,10 +384,17 @@ export class WalletUpdater extends InventoryProcessor {
                 signal?.throwIfAborted();
                 check(draft.revision === base.revision, "wallet changed during update; retry");
                 if (reset) {
-                    this.reorgOperations(draft);
+                    const retained =
+                        options.historyGeneration !== undefined &&
+                        (draft.compactHistory ||
+                            !!draft.compactIndexedHead ||
+                            !!draft.compactFinalized) &&
+                        !draft.invalidated;
+                    this.reorgOperations(draft, retained);
+                    delete draft.preparationSnapshot;
                     draft.notes = {};
                     draft.credits = {};
-                    delete draft.observedThrough;
+                    if (!retained || options.compactRebuildCheckpoint) delete draft.observedThrough;
                     delete draft.discoveryThrough;
                     delete draft.discoveryRanges;
                     delete draft.recoveryBoundary;
@@ -379,7 +405,10 @@ export class WalletUpdater extends InventoryProcessor {
                     delete draft.invalidated;
                     delete draft.unresolvedDeliveries;
                 }
-                if (options.inventoryOnly) delete draft.preparationSnapshot;
+                if (options.compactRebuildCheckpoint)
+                    draft.compactRebuildCheckpoint = { ...options.compactRebuildCheckpoint };
+                if (options.inventoryOnly || options.compactRebuildCheckpoint)
+                    delete draft.preparationSnapshot;
                 mergeReceiptRecords(draft, { notes, credits, checkpoint: block });
                 if (options.refreshState !== false)
                     observations.forEach((item, index) => {
@@ -414,8 +443,34 @@ export class WalletUpdater extends InventoryProcessor {
                     unresolved[key(candidate)] = structuredClone(candidate);
                 if (Object.keys(unresolved).length) draft.unresolvedDeliveries = unresolved;
                 else delete draft.unresolvedDeliveries;
-                if (options.historyGeneration !== undefined)
+                if (options.historyGeneration !== undefined) {
                     draft.publicHistoryGeneration = options.historyGeneration;
+                    if (options.compactHistory) draft.compactHistory = true;
+                    else if (options.compactHistory === false) {
+                        delete draft.compactHistory;
+                        delete draft.compactRebuildCheckpoint;
+                    }
+                    const target = options.compactIndexedHead;
+                    if (draft.compactHistory && target) {
+                        if (draft.compactIndexedHead?.number === target.number)
+                            check(
+                                draft.compactIndexedHead.hash === target.hash,
+                                "Compact index target changed"
+                            );
+                        if (
+                            !draft.compactIndexedHead ||
+                            target.number > draft.compactIndexedHead.number
+                        )
+                            draft.compactIndexedHead = { number: target.number, hash: target.hash };
+                    }
+                    const stable = options.compactFinalized;
+                    if (
+                        draft.compactHistory &&
+                        stable &&
+                        (!draft.compactFinalized || draft.compactFinalized.number < stable.number)
+                    )
+                        draft.compactFinalized = { number: stable.number, hash: stable.hash };
+                }
                 let replayChanged = false;
                 if (options.queueCreditReplay) {
                     const fresh = credits.filter(
@@ -443,10 +498,14 @@ export class WalletUpdater extends InventoryProcessor {
                 ) {
                     const previousTarget =
                         draft.discoveryRanges?.at(-1)?.block ?? draft.discoveryThrough;
+                    const discovered =
+                        options.compactHistory && options.discoveryBlock
+                            ? options.discoveryBlock
+                            : block;
                     const required =
-                        previousTarget && previousTarget.number > block.number
+                        previousTarget && previousTarget.number > discovered.number
                             ? previousTarget
-                            : { number: block.number, hash: block.hash };
+                            : { number: discovered.number, hash: discovered.hash };
                     if (
                         !draft.creditReplayTarget ||
                         draft.creditReplayTarget.number < required.number

@@ -64,20 +64,55 @@ A shared encrypted Store/codec can isolate accounts by scope; hosts using differ
 
 | Entry point | Responsibility |
 | --- | --- |
-| `synchronizeHistory({ fromBlock?, toBlock?, pageSize?, signal?, onProgress? })` | Fetch/verify/commit public headers, successful receipts, parsed deliveries and position validation, including empty ranges. |
+| `synchronizeHistory({ fromBlock?, toBlock?, pageSize?, signal?, onProgress? })` | Verify and commit public event or receipt pages, including empty ranges. |
 | `scanHistory(decryptor, { offline?, reset?, fromBlock?, toBlock?, signal?, onProgress? })` | Read retained public pages and atomically commit each private batch with its independent contiguous cursor. |
 | `refreshState()` | Refresh known assets and in-flight operations at the known primary-chain head; does not claim unscanned history was processed. |
 | `retryUnresolved(decryptor)` | Retry retained ambiguous candidates without moving discovery coverage. |
 | `getScanStatus()` | Public/account committed checkpoints, unresolved count and asset completeness relative to the public checkpoint. |
 | `refresh(range).then(pending => pending.decrypt(decryptor))` | Convenient public synchronization followed by the same per-batch private scan. |
 
-Public pages default to 100 blocks, maximum 256; extremely dense pages or pages exceeding the byte budget require a smaller range. Pages, rather than an entire historical scan, are held in memory. Progress distinguishes processing from committed checkpoints. Account cursors advance only across contiguous covered ranges, including empty ones. An empty range skips decryption but still refreshes known state unless offline or explicitly disabled. Offline scans never refresh spent status; newly recovered assets remain unknown until online refresh.
+Public pages default to 100 blocks, maximum 256. In compact mode this limit counts only event-bearing heights. Up to two additional headers identify empty interval boundaries. Extremely dense pages may require a smaller page size or larger retention budget. Pages, rather than an entire historical scan, are held in memory. Progress distinguishes processing from committed checkpoints. Account cursors advance only across contiguous covered ranges, including empty ones. An empty range skips decryption but still refreshes known state unless offline or explicitly disabled. Offline scans never refresh spent status; newly recovered assets remain unknown until online refresh.
 
-Sessions sharing one `PublicHistoryStore` instance serialize public tasks and reuse completed overlapping ranges. Cancelling one subscriber stops its wait, not the download another subscriber needs. Share the instance per deployment; independently opened processes/tabs use storage CAS for consistency but do not coalesce network requests. Without an injected persistent cache, sessions sharing the same `Invisi` receive an ephemeral shared cache.
+Sessions sharing one `PublicHistoryStore` instance serialize public tasks and reuse completed overlapping ranges. Cancelling a compact scan aborts that cursor stream. Other queued subscribers can resume from committed intervals. Share the instance per deployment; independently opened processes/tabs use storage CAS for consistency but do not coalesce network requests. Without an injected persistent cache, sessions sharing the same `Invisi` receive an ephemeral shared cache.
 
 Synchronization checks canonical anchors. On a fork, public generation changes, orphan coverage is removed, and each account is fenced on its next read/scan. Rebuild with `scanHistory(decryptor, { reset: true })`; uncertain/externalized operations remain available for reconciliation. The reset must start at the deployment block for a complete rebuild. `history.pruneBefore(block)` evicts whole old pages while retaining the historical public checkpoint: offline rescanning evicted ranges fails explicitly. Re-download them with `synchronizeHistory({ fromBlock, toBlock })` before scanning or retrying. Missing/corrupt cached page data is re-fetched by explicit synchronization of that range.
 
-The cache trusts the host storage's integrity; its digest detects accidental corruption, not a malicious host rewriting both metadata and pages. Verification follows the existing trust model: Chain RPC authenticates receipts and block identities, while Protocol RPC supplies candidate discovery. This is not a cryptographic proof that the indexer omitted no transactions. Cached receipt parsing and delivery position checks are reused across accounts; Credit recovery can still request membership for newly reconstructed states absent from public deliveries.
+The cache trusts the host storage's integrity; its digest detects accidental corruption, not a malicious host rewriting both metadata and pages. The indexer can omit transactions in either discovery mode. An independent Chain RPC can authenticate receipt bytes and block identities for the candidates that the indexer returns.
+
+### Choosing a history source
+
+A session using a pinned `TrustedProvider` and the same `ProtocolRpcClient` automatically uses compact discovery on Protocol RPC v1.4.0. Independent readers retain receipt-based discovery. To select a source explicitly, including with a wrapped reader, pass a shared history to the session.
+
+```ts
+const publicHistory = new PublicHistory({
+    store: publicStore,
+    reader: chainReader,
+    protocol,
+    protocolRpc: client.withReader(chainReader),
+    source: "compact",
+});
+const session = new WalletSession({ invisi, wallet, protocol, store, publicHistory });
+await (await session.refresh()).decrypt(decryptor);
+const { unscannedRanges } = await session.getScanStatus();
+```
+
+Compact discovery trusts the indexer's public event metadata. It checks canonical headers for changed heights and range boundaries, matches deliveries to insertions, and stores sparse public pages without receipts or preverified positions. The account scan authenticates local plaintext, recomputes commitments and verifies membership for recovered Notes and Credits before updating inventory. It checks consumption and grant status through the configured chain reader. A trusted publisher remains the source of chain facts when using `TrustedProvider`. An offline compact scan that needs an uncached membership proof or slice boundary stops until it can run online.
+
+Compact requests span up to 1,000,000 heights. `synchronizeHistory` accepts `direction: "forward" | "backward"` and an optional exact `blockHash` for `toBlock`. Automatic scans request up to the lower of the current index and chain heads. An automatic request may be shortened when the serving index lags. Only completed intervals count toward discovery. Discovery and membership verification can use different heights. Historical inputs use roots accepted at the canonical observation block without counting newer heights as discovered.
+
+The wallet stores the highest authenticated index target and its hash independently of public page retention. Each new target is bounded by the readable chain head. A lagging replica can shorten a request while the previous target and its gaps remain visible. A confirmed fork that replaces the target allows a lower one. Each poll uses a single status snapshot for planning. The service's native finalized claim must match the selected reader's canonical header. An independent reader must also authorize the claim with its own native finalized tag. The wallet retains a rollback checkpoint at the lower of this verified height and the index. Missing finality leaves the last verified checkpoint in place. A completed event page, cached tip or payment receipt alone never establishes native finality.
+
+With chain tip 120, index 118, finality 115 and wallet coverage of 100–108 and 111–115, scan 116–118 first and recover 109–110 next. The last three heights are reversible. Once both intervals and any Credit replay finish, `isSynced` is true through 118. Keep polling with `refresh()` or online `scanHistory()` even when `nextAction` is `"none"`. An explicit range entirely above the index reports pending indexing.
+
+Before advancing finality, the SDK checks the previous checkpoint and historical anchors. A conflicting finalized hash stops the scan. A fork above it triggers recovery from the previous checkpoint. Without that checkpoint, recovery uses a matching retained canonical header or starts at deployment. Retained coverage below the fork preserves its gaps. Each wallet retains its own authenticated checkpoint even if the public cache is replaced or other accounts advance finality. Without a trustworthy common anchor, an account replays from deployment. The wallet removes orphaned deliveries, drops stale preparation and spent observations, refreshes known inputs and replays Credit transitions in order. Affected archived inputs and externalized journals return to the active set before the wallet becomes usable again. Submitted, exported, uncertain and worker-owned payments keep their identities and reservations. Local prepared drafts survive if their preparation and inputs predate the rollback. Affected unexported drafts with no worker or submission are abandoned and release only their own reservations. A transient reader failure or lag alone never triggers a rewind.
+
+Cache generations are local to each public store. When a cache is replaced, the wallet checks shared block hashes and adjacent parent hashes. Offline appends require a matching boundary. If it is missing, run an online scan to verify the previous endpoint. An account with prior coverage retains a newly verified target even if the selected range is still pending or the first compact query after receipt discovery returns no page.
+
+After an offline rebuild without a comparable checkpoint, the wallet keeps the previous branch identity and blocks spending until an online scan checks it. A lost broadcaster acknowledgement can be retried with the frozen request on the same branch. On a fork, reconcile the original payment. A shared input stays reserved until all outstanding claims on it are resolved.
+
+When a continuation cursor expires, the SDK rechecks the highest complete anchor if present, discards unfinished fragments and resumes from the outstanding interval. Each stream permits two automatic restarts. A changed anchor, persistent cursor failure or another RPC error stops the stream. A later run uses committed ranges. Only read queries are repeated. Payment operations and their input reservations remain in the wallet journal.
+
+Set `source: "receipts"` to use the existing receipt audit, including on older servers. Compact and receipt caches use distinct keys. Switching a wallet from compact discovery to receipt auditing requires an online rebuild with `reset: true` from deployment. The rebuild checks the wallet’s existing finalized checkpoint and preserves outstanding payment claims.
 
 Authorization uses `operation.exportWalletAuthorization()`, ethers `signTypedData()` and `operation.withWalletSignature(signature)`. Native request/response envelopes are unnecessary.
 
@@ -98,7 +133,11 @@ const publicStore = new SQLitePublicHistoryStore(database, {
 const privateStore = new SQLiteWalletStore(database, accountCodec, { recentRecords: 128 });
 ```
 
-`refresh()` stages the first bounded recent page and returns the independently checked target block. `fromBlock` is an optional lower recovery bound (default deployment), and `toBlock` fixes this run's indexed target. `pending.decrypt(decryptor)` then interleaves missing-page downloads, account scanning and batch commits. It does not download an entire old chain only to evict it before scanning. Online `scanHistory` re-fetches missing ranges; offline scans fail explicitly when retained coverage is missing. A separate `synchronizeHistory` call can still prefetch a range, but data beyond the cache budget is evicted normally.
+`refresh()` stages the first bounded recent page. `fromBlock` is an optional lower recovery bound (default deployment), and `toBlock` fixes this run's indexed target. `pending.decrypt(decryptor)` then interleaves missing-page downloads, account scanning and batch commits. It does not download an entire old chain only to evict it before scanning. Online `scanHistory` re-fetches missing ranges; offline scans fail explicitly when retained coverage is missing. A separate `synchronizeHistory` call can still prefetch a range, but data beyond the cache budget is evicted normally.
+
+During forward compact recovery, `pending.block` describes the staged public page. Use the `block` returned by a successful `decrypt()` or `scanHistory()` to resume discovery at the next height. This is the end of contiguous account coverage within the requested interval. For example, when scanning 14–16 with coverage through 15, resume at 16. Use `getScanStatus()` to find any older gaps.
+
+An explicit online `scanHistory()` interval from `H + 1` to `H` refreshes known state at H without discovery. This convention requires state refresh and excludes resets. Its returned block identifies the observation height. Keep the previous discovery checkpoint.
 
 The built-in Memory, SQLite and IndexedDB wallet adapters use encrypted per-record rows plus small encrypted checkpoint metadata. Only changed rows, encrypted locators and metadata are written, atomically under the account revision. Active row counts and ciphertext digests bind the inventory to that metadata: missing or replayed rows fail instead of appearing as an empty wallet. Existing single-blob wallet data migrates on the next successful write; a failed migration leaves the previous blob intact. Custom codecs must losslessly preserve storage metadata; the SDK checks the round trip before publishing changed rows or checkpoints. Custom atomic adapters retain their blob layout until they implement `readPage` and `compareAndSwapBatch`; paging APIs fail explicitly if those capabilities are absent. An already migrated wallet cannot be opened through a blob-only adapter.
 
@@ -118,7 +157,7 @@ if (page.nextCursor) {
 
 Raw store users can call `readRecords(scope, { kind, limit, cursor })` for Notes, Credits, operations, reservations or unresolved candidates. Rows use an encrypted per-wallet index secret and discovery sequence, rather than public commitments or block heights, for routing. Pages follow discovery order (newly discovered first); the full compatibility view sorts by chain height. Routing still reveals row counts, categories and storage order to the database host.
 
-Old archived rows become `canonical: "unknown"` after public history generation changes; archiving never declares chain finality. Before rebuilding balances after a fork, affected externalized operation journals are restored in bounded batches and their input reservations are reinstated. The wallet stays invalidated until this restoration completes. The SDK does not automatically delete private history, unresolved candidates or in-flight records. Account database lifecycle, export and deliberate deletion belong to the host.
+After a compact rollback, stable archived records checked through the common ancestor follow the new generation. Rows awaiting canonical reconciliation appear as `canonical: "unknown"`. Archiving alone never establishes chain finality. Before rebuilding balances after a fork, affected externalized operation journals are restored in bounded batches and their input reservations are reinstated. The wallet stays invalidated until this restoration completes. Compact rollback removes deliveries and unresolved candidates from the orphaned tail. It preserves in-flight records. Account database lifecycle, export and deliberate deletion belong to the host.
 
 
 Capacity illustration (current tagged storage encoding, 100 blocks/page, fixed-vector single-output Shield with its Note ciphertext and FMD clue; simulated receipts, not measured network traffic). The 128 MiB budget applies per chain/protocol deployment and excludes the private wallet database and page-directory overhead.
@@ -153,19 +192,22 @@ console.log(await session.getFundsStatus(tokenAddress));
 | --- | --- |
 | `recoveryStartHeight` | Protocol deployment height; no inference from the first transaction. |
 | `chainHeight` / `indexedHeight` | Last observed primary-chain tip and independently checked indexer tip; unavailable data stays null. |
+| `finalizedHeight` | Compact mode only. Last verified native finalized checkpoint bounded by the index, or null until established. |
 | `maxScannedHeight` | Highest account-scanned block; gaps below it are allowed. |
 | `fullyScannedHeight` | Contiguous account scan coverage starting at deployment. |
-| `unscannedRanges` / `suggestedScanRanges` | Remaining intervals and recommended head-first/backward scheduling. |
+| `unscannedRanges` / `suggestedScanRanges` | Remaining intervals and recommended head-first/backward scheduling. Compact scans plan through the verified index, including its reversible tail. |
 | `recoveryBoundary` | Persisted split between recent catch-up and older recovery; not the first payment height. |
-| `progress.recent` / `progress.recovery` | Completed/total block counts with an explicitly block-based ratio; empty intervals have ratio null and complete true. These are not Note-weighted work or proving-time estimates. |
-| `scanComplete` | Contiguous canonical account discovery reaches the known chain tip. |
+| `progress.recent` / `progress.recovery` / `progress.overall` | Completed and total blocks through the current discovery target. Empty intervals have a null ratio and complete true. |
+| `scanComplete` | Contiguous canonical account discovery reaches the verified compact index head, or the known chain tip in receipt mode. |
 | `isSynced` | `scanComplete` plus completion of causal Credit recovery. Unresolved authentication candidates are reported independently. |
 | `assetCompleteness` / `unresolvedCount` | Whether unresolved authentication ambiguity still prevents claiming a complete inventory. |
 | `getFundsStatus(token).areFundsSpendable` | At least one known, unreserved Note has a verified unspent observation matching the known head. Independent of historical completeness. |
 
+A fresh compact scan starts at the newest missing height and works backward. With existing coverage, it first scans any new tail forward, then fills the remaining gaps from newest to oldest. Suggestions describe entire gaps. Until the first page commits, recent progress uses the first planned RPC window of up to 1,000,000 heights. The first committed page sets the actual boundary. Earlier gaps remain in historical recovery. A verified rollback discards the boundary when no stable checkpoint survives, or clips it to the start of the affected suffix.
+
 For example, scanning 100–300 and 900–1,000 yields max height 1,000, fully scanned height 300 and a missing interval 301–899. A known unspent Note from 950 can still fund a payment; `isSynced` remains false. Reserved, stale, unknown or invalidated inputs are excluded from spendable funds. Preparation still independently validates membership, consumption, fees and authorization; the status is not a promise that a future transaction succeeds.
 
-Use `onProgress` for processing/committed page events and directions (`forward`, `backward`, `credit-recovery`); use `session.subscribe` for local wallet commits and re-read the status/funds interfaces. The host owns foreground/background scheduling, cancellation and UI text. Each call has a fixed target snapshot; a host can cancel historical recovery at a committed batch and start a new catch-up without losing completed ranges. If the indexer lags the known network tip, status requests an indexer wait instead of declaring full sync.
+Use `onProgress` for processing/committed page events and directions (`forward`, `backward`, `credit-recovery`); use `session.subscribe` for local wallet commits and re-read the status/funds interfaces. The host owns foreground/background scheduling, cancellation and UI text. Each call has a fixed target snapshot; a host can cancel historical recovery at a committed batch and start a new catch-up without losing completed ranges. Receipt mode waits for the indexer to catch the known chain tip. Compact discovery can finish at the index while the chain advances.
 
 The API distinction follows the ideas in [Zcash WalletRead](https://zcash.github.io/librustzcash/rustdoc/latest/zcash_client_backend/data_api/trait.WalletRead.html) and [Android Synchronizer](https://github.com/zcash/zcash-android-wallet-sdk/blob/main/sdk-lib/src/main/java/cash/z/ecc/android/sdk/Synchronizer.kt); the counters here describe Invisi block coverage and Credit recovery.
 
@@ -184,6 +226,8 @@ Measurement version/hash metadata is provenance only. Unsupported shapes return 
 
 Preparation and signing performance: read-only signing freshness checks no longer commit a wallet revision. Store instances keep a bounded decoded-record LRU (512 entries, 8 MiB of ciphertext-weighted data), keyed by storage key, revision and SHA-256 of the ciphertext. Backend revision/integrity checks and CAS writes remain authoritative; modified or failed ciphertext is never accepted from an older cache entry. Every returned state is independently cloned. The cache is never persisted. Scope a store instance to its unlocked wallet lifetime and discard it on lock/logout; keep host lifecycle/permission guards in place. Optional short-lived public-read reuse during quotation is automatic and does not change the preparation API.
 
+
+For managed operations, `session.sendTransaction(operation)` records a pending attempt and rechecks the operation, input reservations, branch and network before calling the injected ethers signer. If the SDK stops before handing over the call, a still-current operation can return to `ready`. A conflicting branch requires reconciliation. After handoff, a lost signer response leaves the operation `uncertain`. Resume and reconcile the original operation before preparing another payment. The signer controls signing and network submission after handoff.
 
 ### Cached and offline preparation
 

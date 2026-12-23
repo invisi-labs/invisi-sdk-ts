@@ -111,7 +111,7 @@ Without a Broadcaster quote, `prove({execution:"aggregate"})` selects the recurs
 
 ## Discovery and gas
 
-Protocol RPC APIv1 separates Note and Credit data. Credit indexed states retain two role deliveries per physical leaf. Session discovery combines candidate transaction references internally and verifies canonical Chain RPC receipts, commitments, role decryption, membership and consumption. Detection is explicit, untrusted filtering; observed or indexed history is not a completeness proof. Keep uncertain inputs reserved until canonical settlement or genuine expiry is established.
+Protocol RPC APIv1 separates Note and Credit data. Credit indexed states retain two role deliveries per physical leaf. Session discovery with an independent Chain RPC verifies canonical receipts, commitments, role decryption, membership and consumption. A pinned trusted publisher can supply [compact history](packages/session/README.md#choosing-a-history-source) through `invisi_getEvents`, with local decryption and membership checks for recovered assets. Detection is explicit, untrusted filtering; observed or indexed history is not a completeness proof. Keep uncertain inputs reserved until canonical settlement or genuine expiry is established.
 
 `prepared.estimateGas()` and managed `operation.estimateGas()` synchronously estimate gas from transaction structure and the embedded benchmark table. They work before authorization, proving or ERC20 approval and require no provider. The estimator never exports a transaction, changes its state or performs an RPC simulation.
 
