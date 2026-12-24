@@ -293,7 +293,12 @@ export class PublicHistoryStore {
                 state.compactTip = { ...block };
         });
     }
-    async append(scope: PublicHistoryScope, input: PublicHistoryPage, generation: number) {
+    async append(
+        scope: PublicHistoryScope,
+        input: PublicHistoryPage,
+        generation: number,
+        backfillRevision?: number
+    ) {
         const page = structuredClone(input);
         // Compact pages may carry two additional headers for empty endpoints.
         // Neither a changed endpoint nor any receipt page gets this exemption.
@@ -372,6 +377,14 @@ export class PublicHistoryStore {
             const overlaps = state.pages.filter(
                 (p) => p.fromBlock <= page.block.number && p.block.number >= page.fromBlock
             );
+            const reference = {
+                fromBlock: page.fromBlock,
+                block: page.block,
+                parentHash: page.headers[0]!.parentHash,
+                key,
+                digest: digest(bytes),
+                bytes: bytes.length,
+            };
             if (overlaps.length) {
                 if (
                     overlaps.length === 1 &&
@@ -379,16 +392,23 @@ export class PublicHistoryStore {
                     overlaps[0]!.digest === digest(bytes)
                 )
                     return;
-                throw Error("public history coverage conflict; retry synchronization");
-            }
-            state.pages.push({
-                fromBlock: page.fromBlock,
-                block: page.block,
-                parentHash: page.headers[0]!.parentHash,
-                key,
-                digest: digest(bytes),
-                bytes: bytes.length,
-            });
+                if (!scope.compact || state.revision !== backfillRevision)
+                    throw Error("public history coverage conflict; retry synchronization");
+                // A validated account refill may span cached islands. Never evict
+                // a partial overlap or publish overlapping cache references.
+                headerHashes([...overlaps.map((p) => p.block), ...page.headers]);
+                if (
+                    overlaps.every(
+                        (p) => p.fromBlock >= page.fromBlock && p.block.number <= page.block.number
+                    )
+                ) {
+                    removed.push(...overlaps);
+                    state.pages = state.pages.filter((p) => !overlaps.includes(p));
+                    state.pages.push(reference);
+                } else {
+                    removed.push(reference);
+                }
+            } else state.pages.push(reference);
             state.pages.sort((a, b) => (a.fromBlock < b.fromBlock ? -1 : 1));
             for (let i = 1; i < state.pages.length; i++) {
                 const left = state.pages[i - 1]!,

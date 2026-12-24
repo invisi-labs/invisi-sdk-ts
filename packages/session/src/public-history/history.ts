@@ -3,6 +3,7 @@ import {
     compactPages,
     compactHeads,
     compactObservation,
+    compactBackfill,
     type CompactHeads,
     compactTarget,
     compactSpan,
@@ -15,6 +16,7 @@ import {
     registerPreparationHistoryCapture,
 } from "../sync/preparation-capture";
 import { highestGap } from "./coverage";
+import { headerHashes } from "./checkpoints";
 import { readIndexedHead } from "../sync/indexed-head";
 import type { ChainReader, CanonicalBlock, ProtocolDataProvider } from "@invisi-labs/protocol";
 import type { Protocol } from "@invisi-labs/rpc";
@@ -308,9 +310,19 @@ export class PublicHistory {
                 .filter((p, i) => before.pages[i + 1]?.fromBlock !== p.block.number + 1n)
                 .map((p) => p.block),
         ];
+        // Only the previously authenticated floor can seal earlier observations.
+        // A newly advanced finalized tag must not hide a fork in the old tail.
+        // Keep local hash/parent conflicts fatal, including after cache eviction.
+        if (stable)
+            headerHashes(
+                [stable, ...recorded.filter((a) => a.number <= stable.number)],
+                "Compact history conflicts with finalized data"
+            );
         const anchors = [
             ...new Map(
-                recorded.map((anchor) => [`${anchor.number}:${anchor.hash}`, anchor])
+                recorded
+                    .filter((anchor) => !stable || anchor.number > stable.number)
+                    .map((anchor) => [`${anchor.number}:${anchor.hash}`, anchor])
             ).values(),
         ];
         const batch = reader.getCanonicalBlocks;
@@ -337,8 +349,6 @@ export class PublicHistory {
         }
         if (mismatch === undefined) return before;
         if (stable && stable.number >= this.scope.deploymentBlock) {
-            if (stable.number >= mismatch)
-                throw Error("Compact history conflicts with finalized data");
             return store.rewind(this.scope, stable.number, stable, before.revision);
         }
         let ancestor = this.scope.deploymentBlock - 1n;
@@ -446,7 +456,10 @@ export class PublicHistory {
 
     /** A single cursor stream handles each missing span, even across local account commits. */
     private async *compactRange(
-        settings: PublicSyncOptions & { [compactObservation]?: CompactHeads }
+        settings: PublicSyncOptions & {
+            [compactObservation]?: CompactHeads;
+            [compactBackfill]?: boolean;
+        }
     ): AsyncGenerator<PublicHistoryPage> {
         const { protocol, reader, protocolRpc, store } = this.options;
         settings.signal?.throwIfAborted();
@@ -528,6 +541,7 @@ export class PublicHistory {
             )
                 await store.confirmCompactTip(this.scope, generation, verified);
         }
+        const joined = !forward && settings[compactBackfill] === true;
         let cursor = forward ? lower : target;
         plan: while (cursor >= lower && cursor <= target) {
             settings.signal?.throwIfAborted();
@@ -573,7 +587,12 @@ export class PublicHistory {
             }
             // A public resume can skip evicted, already-verified ranges. Account scans
             // supply explicit bounds and refill the missing pages for local processing.
-            const ranges = settings.fromBlock === undefined ? (state.coverage ?? []) : state.pages;
+            const ranges =
+                settings.fromBlock === undefined
+                    ? (state.coverage ?? [])
+                    : joined
+                      ? []
+                      : state.pages;
             const done = ranges.find((p) => p.fromBlock <= cursor && p.block.number >= cursor);
             if (done) {
                 cursor = forward ? done.block.number + 1n : done.fromBlock - 1n;
@@ -616,7 +635,12 @@ export class PublicHistory {
             )) {
                 this.report("validate", "processing", target, state.through);
                 settings.signal?.throwIfAborted();
-                state = await store.append(this.scope, page, generation);
+                state = await store.append(
+                    this.scope,
+                    page,
+                    generation,
+                    joined ? state.revision : undefined
+                );
                 // In reverse order the first complete interval starts at the
                 // service's accepted endpoint, even when it clips the request.
                 if (readsTip && !forward && !last)

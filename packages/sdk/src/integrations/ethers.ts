@@ -576,14 +576,7 @@ export class EthersChainReader implements ChainReader, RegistryReader, FactoryRe
         });
     }
 
-    private async read(
-        context: { chainId: bigint },
-        address: Address,
-        abi: ConstructorParameters<typeof Interface>[0],
-        functionName: string,
-        args: readonly unknown[],
-        block?: CanonicalBlock
-    ): Promise<unknown> {
+    private async checkedReader(context: { chainId: bigint }, block?: CanonicalBlock) {
         const scoped = block && this.#submissionReads.get(block);
         if (scoped) {
             scoped.assertOpen();
@@ -597,9 +590,22 @@ export class EthersChainReader implements ChainReader, RegistryReader, FactoryRe
                 );
             }
         }
-        return new Contract(getAddress(address), abi, scoped || this.client).getFunction(
-            functionName
-        )(...args, ...(block ? [{ blockTag: block.number }] : []));
+        return scoped || this.client;
+    }
+
+    private async read(
+        context: { chainId: bigint },
+        address: Address,
+        abi: ConstructorParameters<typeof Interface>[0],
+        functionName: string,
+        args: readonly unknown[],
+        block?: CanonicalBlock
+    ): Promise<unknown> {
+        const reader = await this.checkedReader(context, block);
+        return new Contract(getAddress(address), abi, reader).getFunction(functionName)(
+            ...args,
+            ...(block ? [{ blockTag: block.number }] : [])
+        );
     }
 
     async getTokenBalanceAllowance(
@@ -877,24 +883,24 @@ export class EthersChainReader implements ChainReader, RegistryReader, FactoryRe
     async isSpent(context: DeploymentContext, nullifiers: readonly Hex[], block: CanonicalBlock) {
         const copied = nullifiers.map(word);
         const result: boolean[] = [];
+        if (!copied.length) return result;
+        // One bounded vector at a single block. Fence the whole read on both sides,
+        // retaining the four-call concurrency limit and submission reader lifetime.
+        const client = await this.checkedReader(context, block);
+        const spent = new Contract(
+            getAddress(context.protocolAddress),
+            invisiCoreAbi,
+            client
+        ).getFunction("isNullifierSpent");
         for (let offset = 0; offset < copied.length; offset += 4) {
+            const group = copied.slice(offset, offset + 4);
             result.push(
                 ...(await Promise.all(
-                    copied
-                        .slice(offset, offset + 4)
-                        .map((nf) =>
-                            this.read(
-                                context,
-                                context.protocolAddress,
-                                invisiCoreAbi,
-                                "isNullifierSpent",
-                                [nf],
-                                block
-                            ).then(boolean)
-                        )
+                    group.map((nf) => spent(nf, { blockTag: block.number }).then(boolean))
                 ))
             );
         }
+        if (copied.length > 1) await this.checkedReader(context, block);
         return result;
     }
 

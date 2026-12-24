@@ -1,3 +1,4 @@
+import { inventoryChanges } from "./compact-inventory";
 import type { PreparationCapture } from "./preparation-capture";
 import { mergeCoverage } from "../public-history/coverage";
 import { certifiedHistoryBatch, certifyHistoryBatch } from "../public-history/authentication";
@@ -288,25 +289,38 @@ export class WalletUpdater extends InventoryProcessor {
                     credits.map((record) => [record.commitment + ":" + record.role, record])
                 ),
             };
+            const changes = inventoryChanges(base, cachedPage, options, observation);
             const observations: Array<{ kind: "notes" | "credits"; id: string; nullifier: Hex }> =
                 [];
-            for (const [id, record] of Object.entries(allNotes))
-                observations.push({
-                    kind: "notes",
-                    id,
-                    nullifier: await nullifier.compute(
-                        scope.chainId,
-                        BigInt(scope.protocolAddress),
-                        record.commitment,
-                        record.note.nonce
-                    ),
-                });
-            for (const [id, record] of Object.entries(allCredits))
-                observations.push({
-                    kind: "credits",
-                    id,
-                    nullifier: await this.creditNullifier(record.state),
-                });
+            const carried: Array<{ kind: "notes" | "credits"; id: string; spent: boolean }> = [];
+            for (const kind of ["notes", "credits"] as const) {
+                for (const [id, record] of Object.entries(
+                    kind === "notes" ? allNotes : allCredits
+                )) {
+                    const old = base[kind][id];
+                    const known =
+                        changes &&
+                        old &&
+                        old.spent !== "unknown" &&
+                        old.checkedThrough &&
+                        old.checkedThrough.number === base.observedThrough?.number &&
+                        old.checkedThrough.hash === base.observedThrough.hash;
+                    const word =
+                        known && !changes.size
+                            ? undefined
+                            : "state" in record
+                              ? await this.creditNullifier(record.state)
+                              : await nullifier.compute(
+                                    scope.chainId,
+                                    BigInt(scope.protocolAddress),
+                                    record.commitment,
+                                    record.note.nonce
+                                );
+                    if (known && (!word || !changes.has(word.toLowerCase()))) {
+                        carried.push({ kind, id, spent: old.spent === "spent" });
+                    } else if (word) observations.push({ kind, id, nullifier: word });
+                }
+            }
             const spentByNullifier = new Map<Hex, boolean>();
             if (options.refreshState !== false) {
                 const unique = [...new Set(observations.map((item) => item.nullifier))];
@@ -336,7 +350,11 @@ export class WalletUpdater extends InventoryProcessor {
                     typeof reader.getCreditStatus === "function",
                 "Credit grant status reader required"
             );
-            if (options.refreshState !== false && reader.getCreditStatus) {
+            if (
+                options.refreshState !== false &&
+                reader.getCreditStatus &&
+                (!changes || observations.some((item) => item.kind === "credits"))
+            ) {
                 const grants = new Map<
                     string,
                     { note: (typeof allCredits)[string]["state"]["note"]; ids: string[] }
@@ -410,6 +428,24 @@ export class WalletUpdater extends InventoryProcessor {
                 if (options.inventoryOnly || options.compactRebuildCheckpoint)
                     delete draft.preparationSnapshot;
                 mergeReceiptRecords(draft, { notes, credits, checkpoint: block });
+                if (!changes) {
+                    if (
+                        options.compactHistory &&
+                        options.inventoryOnly &&
+                        options.refreshState !== false &&
+                        cachedPage
+                    )
+                        draft.compactAuditAt = observation.timestamp;
+                    else delete draft.compactAuditAt;
+                }
+                for (const item of carried) {
+                    const record = draft[item.kind][item.id];
+                    if (record)
+                        mergeSpentObservation(record, {
+                            spent: item.spent ? "spent" : "unspent",
+                            checkedThrough: { number: observation.number, hash: observation.hash },
+                        });
+                }
                 if (options.refreshState !== false)
                     observations.forEach((item, index) => {
                         const record = draft[item.kind][item.id];

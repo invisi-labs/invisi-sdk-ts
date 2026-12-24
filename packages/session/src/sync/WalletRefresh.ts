@@ -2,6 +2,7 @@ import {
     compactHeads,
     retainCompactTarget,
     compactObservation,
+    compactBackfill,
     compactTarget,
     CompactHistoryPendingError,
 } from "../public-history/compact";
@@ -99,7 +100,8 @@ export async function prepareWalletRefresh(
                 target,
                 size,
                 !!settings.reset,
-                history.source === "compact"
+                history.source === "compact",
+                true
             );
         const stagingOptions = {
             pageSize: size,
@@ -118,6 +120,7 @@ export async function prepareWalletRefresh(
                 try {
                     staged = await history.acquirePage(initial.fromBlock, initial.toBlock, {
                         ...stagingOptions,
+                        ...(initial.joined ? { [compactBackfill]: true } : {}),
                         ...(history.source === "compact" ? { direction: initial.direction } : {}),
                     });
                     break;
@@ -159,7 +162,7 @@ export async function prepareWalletRefresh(
             history.source === "compact" && staged && initial?.toBlock === target
                 ? staged.page.block.number
                 : target;
-        scanThrough = initial?.direction === "forward" ? target : effective;
+        scanThrough = initial?.direction === "forward" || initial?.joined ? target : effective;
         block = await options.chainReader!.getBlock(effective);
         if (block.number !== effective) throw Error("Wrong wallet refresh anchor");
     }

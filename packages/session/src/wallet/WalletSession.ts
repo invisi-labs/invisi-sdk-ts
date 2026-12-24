@@ -523,7 +523,12 @@ export class WalletSession {
     }
 
     /** Stage indexed pages; inject App decryption to validate and atomically commit state. */
-    async refresh(options: RefreshOptions = {}) {
+    async refresh(
+        options: RefreshOptions & {
+            /** Keep discovery and spent checks, but defer payment material to online preparation. */
+            inventoryOnly?: boolean;
+        } = {}
+    ) {
         const request = { ...options };
         await this.ready();
         const provider = this.#options.protocolRpc;

@@ -244,11 +244,25 @@ it("limits actual nullifier contract calls to four while preserving vector order
         const [nf] = abi.decodeFunctionData("isNullifierSpent", request.data);
         return abi.encodeFunctionResult("isNullifierSpent", [BigInt(nf) % 2n === 1n]);
     });
-    const reader = new EthersChainReader(provider({ getBlock: async () => block, call }));
+    const getBlock = vi.fn(async () => block);
+    const reader = new EthersChainReader(provider({ getBlock, call }));
     const words = Array.from({ length: 40 }, (_, index) => word(BigInt(index)));
     expect(await reader.isSpent(context, words, block)).toEqual(
         words.map((_, index) => index % 2 === 1)
     );
     expect(call).toHaveBeenCalledTimes(40);
     expect(peak).toBe(4);
+    expect(getBlock).toHaveBeenCalledTimes(2);
+});
+
+it("rejects the entire spent vector if the anchor changes during the last group", async () => {
+    const abi = new Interface(invisiCoreAbi);
+    const call = vi.fn(async () => abi.encodeFunctionResult("isNullifierSpent", [false]));
+    const getBlock = vi
+        .fn()
+        .mockResolvedValueOnce(block)
+        .mockResolvedValue({ ...block, hash: word(5n) });
+    const reader = new EthersChainReader(provider({ getBlock, call }));
+    await expect(reader.isSpent(context, [word(1n), word(2n)], block)).rejects.toThrow(/canonical/);
+    expect(call).toHaveBeenCalledTimes(2);
 });

@@ -1,16 +1,34 @@
-import { compactObservation, CompactHistoryPendingError, type CompactHeads } from "./compact";
-import type { WalletState, WalletScope, WalletStore } from "../storage/state";
+import {
+    compactBackfill,
+    compactSpan,
+    compactObservation,
+    CompactHistoryPendingError,
+    type CompactHeads,
+} from "./compact";
+import type { Checkpoint, WalletState, WalletScope, WalletStore } from "../storage/state";
 import { highestGap, type CoverageRange } from "./coverage";
 import { PublicHistory, type AcquiredHistoryPage, type PublicSyncOptions } from "./history";
 import type { PublicHistorySnapshot } from "./store";
 export function accountCoverage(
     state: WalletState,
     deployment: bigint
-): CoverageRange<import("../storage/state").Checkpoint>[] {
+): CoverageRange<Checkpoint>[] {
     return (
         state.discoveryRanges ??
         (state.discoveryThrough ? [{ fromBlock: deployment, block: state.discoveryThrough }] : [])
     );
+}
+// Account coverage is merged and ordered. Avoid walking every retained range
+// for each log when backfilling a fragmented wallet.
+function alreadyCovered(ranges: readonly CoverageRange<Checkpoint>[], height: bigint) {
+    let lo = 0,
+        hi = ranges.length;
+    while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (ranges[mid]!.block.number < height) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < ranges.length && ranges[lo]!.fromBlock <= height;
 }
 export function firstScanRange(
     state: WalletState,
@@ -20,8 +38,11 @@ export function firstScanRange(
     target: bigint,
     size: number,
     reset = false,
-    compact = false
-): { fromBlock: bigint; toBlock: bigint; direction: "forward" | "backward" } | undefined {
+    compact = false,
+    online = false
+):
+    | { fromBlock: bigint; toBlock: bigint; direction: "forward" | "backward"; joined?: true }
+    | undefined {
     if (lower > target) return undefined;
     const ranges = reset ? [] : accountCoverage(state, deployment),
         highest = ranges.at(-1)?.block.number;
@@ -31,7 +52,17 @@ export function firstScanRange(
             return { fromBlock, toBlock: target, direction: "forward" };
         }
         const gap = highestGap(ranges, lower, target);
-        return gap ? { ...gap, direction: "backward" } : undefined;
+        if (!gap) return undefined;
+        if (
+            online &&
+            target - lower < compactSpan &&
+            highestGap(ranges, lower, gap.fromBlock - 1n)
+        ) {
+            const prefix = ranges.find((r) => r.fromBlock <= lower && r.block.number >= lower);
+            const fromBlock = prefix ? prefix.block.number + 1n : lower;
+            return { fromBlock, toBlock: gap.toBlock, direction: "backward", joined: true };
+        }
+        return { ...gap, direction: "backward" };
     }
     if (highest !== undefined && highest >= target) {
         const gap = highestGap(ranges, lower, target);
@@ -80,7 +111,8 @@ export async function* priorityPages(
         settings.target,
         settings.size,
         !!settings.reset,
-        history.source === "compact"
+        history.source === "compact",
+        !settings.offline
     );
     const refill = settings.offline
         ? undefined
@@ -96,14 +128,27 @@ export async function* priorityPages(
         let range = initial;
         while (range) {
             const { fromBlock, toBlock, direction } = range;
+            const backfill =
+                range.joined && refill ? { ...refill, [compactBackfill]: true } : refill;
             const pages =
                 direction === "forward"
                     ? history.pages(fromBlock, toBlock, refill, staged)
-                    : history.pagesReverse(fromBlock, toBlock, refill, staged);
+                    : history.pagesReverse(fromBlock, toBlock, backfill, staged);
+            const retained = range.joined
+                ? accountCoverage(base, history.scope.deploymentBlock)
+                : [];
             let processed = false;
             for await (const page of pages) {
-                yield { page, direction };
                 processed = true;
+                if (range.joined) {
+                    if (!highestGap(retained, page.fromBlock, page.block.number)) continue;
+                    // Keep the shared cache complete. Only the account's discovery
+                    // projection omits old logs. Credit replay reads the full page.
+                    const logs = page.logs.filter(
+                        (log) => !alreadyCovered(retained, log.blockNumber!)
+                    );
+                    yield { page: { ...page, logs }, direction };
+                } else yield { page, direction };
             }
             if (!processed && settings.reset) throw new CompactHistoryPendingError();
             staged = undefined;

@@ -73,6 +73,11 @@ export function validateState(state: WalletState, scope: WalletScope, revision: 
         (!Number.isSafeInteger(state.publicHistoryGeneration) || state.publicHistoryGeneration < 1)
     )
         throw new Error("invalid public history generation");
+    if (
+        state.compactAuditAt !== undefined &&
+        (typeof state.compactAuditAt !== "bigint" || state.compactAuditAt < 0n)
+    )
+        throw Error("invalid compact audit time");
     if (state.compactHistory !== undefined && state.compactHistory !== true)
         throw Error("invalid compact history marker");
     for (const point of [

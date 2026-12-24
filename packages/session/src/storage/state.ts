@@ -68,6 +68,8 @@ export interface WalletState {
     publicHistoryGeneration?: number;
     /** Compact candidate metadata is not an independent receipt audit. */
     compactHistory?: true;
+    /** Chain timestamp of the last complete independent inventory audit. */
+    compactAuditAt?: bigint;
     /** Last authenticated rollback floor for this account, independent of public cache lifetime. */
     compactFinalized?: Checkpoint;
     /** Verified event target, independent of both discovery coverage and the public cache. */

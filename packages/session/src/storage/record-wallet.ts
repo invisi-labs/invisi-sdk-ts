@@ -287,6 +287,7 @@ export class RecordWalletPersistence {
             "rowLocation",
             "recoveryBoundary",
             "compactHistory",
+            "compactAuditAt",
             "creditReplayFrom",
             "creditReplayRevision",
         ] as const;

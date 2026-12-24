@@ -6,6 +6,8 @@ import { expect, it, vi } from "vitest";
 import { MemoryAtomicRecords } from "../storage/store";
 import { PublicHistoryStore } from "./store";
 import { PublicHistory } from "./history";
+import { priorityPages } from "./scan-order";
+import type { WalletScope, WalletStore } from "../storage/state";
 
 const hash = (n: number | bigint) => `0x${n.toString(16).padStart(64, "0")}` as const;
 const block = (number: bigint) => ({
@@ -138,6 +140,33 @@ function fixture(pages: unknown[], head = 1_000_000, finalized?: bigint) {
         history: new PublicHistory({ ...options, source: "compact" }),
     };
 }
+
+it("rechecks one saved floor and the reversible tail without filling 150 old gaps", async () => {
+    const f = fixture([], 400, 300n);
+    const { serializeRecord } = await import("../storage/codec");
+    const before = await f.history.snapshot();
+    const coverage = Array.from({ length: 150 }, (_, i) => {
+        const height = BigInt(2 * i + 1);
+        return { fromBlock: height, block: block(height) };
+    });
+    coverage.push({ fromBlock: 310n, block: block(320n) });
+    await f.store.records.compareAndSwap(before.scopeKey, 0, {
+        revision: 1,
+        data: serializeRecord({ ...before, revision: 1, coverage, verifiedFinalized: block(300n) }),
+    });
+    const reopened = new PublicHistory({ ...f.options, source: "compact" });
+    expect((await reopened.validateCanonical()).coverage).toEqual(coverage);
+    expect(vi.mocked(f.reader.getBlock).mock.calls.map(([n]) => n)).toEqual([300n, 320n]);
+    vi.mocked(f.reader.getBlock).mockImplementation(async (n) =>
+        n === 320n ? { ...block(n), hash: hash(4000) } : block(n)
+    );
+    const rewound = await reopened.validateCanonical();
+    expect(rewound.coverage).toEqual(coverage.slice(0, -1));
+    expect(rewound.generation).toBe(2);
+    vi.mocked(f.reader.getBlock).mockResolvedValueOnce({ ...block(300n), hash: hash(999) });
+    await expect(reopened.validateCanonical()).rejects.toThrow(/finalized checkpoint conflict/);
+    expect(await reopened.snapshot()).toEqual(rewound);
+});
 
 it("uses compact history automatically only for the selected trusted publisher", async () => {
     const { client, options, history } = fixture([]);
@@ -440,4 +469,57 @@ it("rejects a finalized claim whose header differs from the native tag and never
     await expect(f.history.synchronize()).rejects.toThrow(/finalized header mismatch/);
     expect((await f.history.snapshot()).verifiedFinalized).toBeUndefined();
     expect(f.requests).toEqual([]);
+});
+
+it("fills 150 old holes in one query, skipping retained logs only for this account", async () => {
+    const f = fixture(
+        [interval(100, 100, [fragment(100)]), interval(1, 299, [fragment(201), fragment(100)])],
+        300
+    );
+    await f.history.acquirePage(100n, 100n, {});
+    const discoveryRanges = Array.from({ length: 150 }, (_, i) => {
+        const n = BigInt(2 * i + 2);
+        return { fromBlock: n, block: block(n) };
+    });
+    const store = { readSnapshot: async () => ({ discoveryRanges }) } as unknown as WalletStore;
+    const pages = [];
+    for await (const { page } of priorityPages(f.history, store, {} as WalletScope, {
+        lower: 1n,
+        target: 299n,
+        size: 256,
+    }))
+        pages.push(page);
+    expect(f.requests.slice(1)).toEqual([{ fromBlock: 1, toBlock: 299, direction: "backward" }]);
+    expect(pages).toHaveLength(1);
+    expect(pages[0]!.logs.map((l) => l.blockNumber)).toEqual([201n]);
+    const shared = await f.store.pageAt(f.history.scope, 100n);
+    expect(shared?.logs.map((l) => l.blockNumber)).toEqual([100n, 201n]);
+    expect((await f.history.snapshot()).through?.number).toBe(299n);
+});
+
+it("keeps a partially overlapping cache page intact during a joined refill", async () => {
+    const f = fixture(
+        [interval(1, 8, [fragment(2), fragment(6)]), interval(5, 12, [fragment(11), fragment(6)])],
+        13
+    );
+    await f.history.acquirePage(1n, 8n, {});
+    const discoveryRanges = [
+        { fromBlock: 1n, block: block(4n) },
+        { fromBlock: 6n, block: block(7n) },
+        { fromBlock: 13n, block: block(13n) },
+    ];
+    const store = { readSnapshot: async () => ({ discoveryRanges }) } as unknown as WalletStore;
+    const heights = [];
+    for await (const { page } of priorityPages(f.history, store, {} as WalletScope, {
+        lower: 5n,
+        target: 12n,
+        size: 256,
+    }))
+        heights.push(...page.logs.map((log) => log.blockNumber));
+    expect(heights).toEqual([11n]);
+    const cached = await f.store.pageAt(f.history.scope, 2n);
+    expect(cached?.logs.map((log) => log.blockNumber)).toEqual([2n, 6n]);
+    const snapshot = await f.history.snapshot();
+    expect(snapshot.pages).toHaveLength(1);
+    expect(snapshot.through?.number).toBe(12n);
 });

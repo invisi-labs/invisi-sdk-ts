@@ -49,6 +49,8 @@ export const compactSpan = BigInt(MAX_EVENT_BLOCKS);
 
 // A wallet may plan one scan across several public requests. Preserve the
 // authenticated planning bound even if the index advances before the first page.
+// Internal hint for live account backfills spanning disjoint private holes.
+export const compactBackfill = Symbol("compact account backfill");
 export const compactObservation = Symbol("compact history observation");
 export type CompactHeads = Awaited<ReturnType<typeof compactHeads>>;
 

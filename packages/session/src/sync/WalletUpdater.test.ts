@@ -3342,3 +3342,67 @@ it.each([false, true])(
         expect((await resumed.balance(token)).availableKnown).toBe(70n);
     }
 );
+
+it("extends contiguous empty compact pages without rereading all notes, but audits pending submissions", async () => {
+    const { h, f, session } = await compactAccount(16n);
+    const scan = () => session.scanHistory(testDecryptor, { inventoryOnly: true });
+    await scan();
+    const read = vi.mocked(h.reader.isSpent);
+    expect(read).toHaveBeenCalled();
+    read.mockClear();
+    h.head(17n);
+    f.finalize(17n);
+    await scan();
+    expect(read).not.toHaveBeenCalled();
+    const state = await h.store.readSnapshot(session.scope);
+    expect(state.notes[vectors.note.commitment]?.checkedThrough?.number).toBe(17n);
+    await h.store.transaction(session.scope, (d) => {
+        d.operations.pending = {
+            id: "pending",
+            status: "uncertain",
+            inputs: [vectors.note.commitment],
+            payload: { externalized: true },
+        };
+        d.reservations[vectors.note.commitment] = "pending";
+    });
+    h.head(18n);
+    f.finalize(18n);
+    await scan();
+    expect(read).toHaveBeenCalled();
+    expect((await h.store.readSnapshot(session.scope)).reservations[vectors.note.commitment]).toBe(
+        "pending"
+    );
+});
+
+it("keeps compact inventory on the indexed tip and audits it again after five minutes or an explicit payment read", async () => {
+    const { h, f, session } = await compactAccount(16n);
+    let latest = 17n;
+    h.reader.getLatestBlockNumber = async () => latest;
+    const scan = () => session.scanHistory(testDecryptor, { inventoryOnly: true });
+    await scan();
+    const read = vi.mocked(h.reader.isSpent);
+    read.mockClear();
+    await scan();
+    h.head(17n);
+    f.finalize(17n);
+    latest = 18n;
+    await scan();
+    expect(read).not.toHaveBeenCalled();
+    expect((await h.store.readSnapshot(session.scope)).observedThrough?.number).toBe(17n);
+    h.spent();
+    h.head(317n);
+    f.finalize(317n);
+    latest = 318n;
+    await scan();
+    expect(read).toHaveBeenCalled();
+    expect((await h.store.readSnapshot(session.scope)).notes[vectors.note.commitment]?.spent).toBe(
+        "spent"
+    );
+    read.mockClear();
+    await session.scanHistory(testDecryptor, {
+        fromBlock: 319n,
+        toBlock: 318n,
+        inventoryOnly: true,
+    });
+    expect(read).toHaveBeenCalled();
+});

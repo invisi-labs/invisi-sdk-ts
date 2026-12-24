@@ -255,7 +255,8 @@ export async function scanAccount(
         target,
         size,
         !!settings.reset,
-        history.source === "compact"
+        history.source === "compact",
+        !settings.offline
     );
     if (initial && pendingBranch && !settings.reset) {
         // Merging an offline suffix would erase the old endpoint. Refuse the
@@ -333,6 +334,29 @@ export async function scanAccount(
         viewing,
         receivingKeys: receiving.getReceivingKeys(),
     });
+    // Keep discovery at the indexed tip even when the independent network
+    // reader is ahead. A payment's explicit state-only read still uses live state.
+    const inventoryAnchor = (snapshot: Awaited<ReturnType<typeof history.snapshot>>) => {
+        const indexed = snapshot.indexedHead;
+        if (
+            history.source === "compact" &&
+            settings.inventoryOnly &&
+            !stateOnly &&
+            indexed &&
+            indexed.number >= target &&
+            indexed.number >= (base.observedThrough?.number ?? 0n) &&
+            // Surviving grants may have been revoked above the discovery tip.
+            !Object.keys(base.credits).length &&
+            !base.compactRebuildCheckpoint &&
+            !settings.reset &&
+            !Object.keys(base.reservations).length &&
+            !Object.values(base.operations).some((op) =>
+                ["submitted", "uncertain", "reorged"].includes(op.status)
+            )
+        )
+            return indexed;
+        return snapshot.knownHead;
+    };
     let notes = 0,
         credits = 0,
         first = true;
@@ -380,7 +404,7 @@ export async function scanAccount(
         certifyHistoryBatch(batch, page);
         reportProgress(settings.onProgress, { phase: "validate", state: "processing", target });
         const pageSnapshot = await history.snapshot();
-        const observation = pageSnapshot.knownHead ?? batch.block;
+        const observation = inventoryAnchor(pageSnapshot) ?? batch.block;
         const result = await updater.applyUpdates(batch, {
             ...(settings.signal ? { signal: settings.signal } : {}),
             ...(settings.reset && first ? { reset: true } : {}),
@@ -449,7 +473,7 @@ export async function scanAccount(
     if (first && !settings.offline && settings.refreshState !== false) {
         const latest =
             history.source === "compact" && !stateOnly
-                ? (await history.snapshot()).knownHead
+                ? inventoryAnchor(await history.snapshot())
                 : undefined;
         const anchor = latest && latest.number > completed ? latest : block;
         const page = {
@@ -469,7 +493,15 @@ export async function scanAccount(
         await updater.applyUpdates(batch, {
             ...(settings.signal ? { signal: settings.signal } : {}),
             ...(settings.inventoryOnly ? { inventoryOnly: true } : {}),
-            // No history was consumed, so leave the discovery source unchanged.
+            // A no-op poll may reuse the exact same branch, never certify a gap.
+            ...(history.source === "compact" &&
+            settings.inventoryOnly &&
+            !stateOnly &&
+            base.compactHistory &&
+            base.observedThrough?.hash === anchor.hash &&
+            base.observedThrough.number === anchor.number
+                ? { compactHistory: true }
+                : {}),
             historyGeneration: publicState.generation,
             observationBlock: anchor,
             ...(observation
