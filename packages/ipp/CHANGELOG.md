@@ -1,5 +1,9 @@
 # @invisi-labs/ipp
 
+## 1.3.14
+
+- Align exact sibling dependencies with the fixed SDK 1.3.14 release group. Existing integration interfaces are unchanged.
+
 ## 1.3.13
 
 - Ignore unknown fields in IPP responses while keeping input validation strict.

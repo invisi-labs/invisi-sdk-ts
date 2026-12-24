@@ -55,13 +55,13 @@
     "example:services:e2e": "tsx public-services-e2e.ts"
   },
   "dependencies": {
-    "@invisi-labs/protocol": "workspace:1.3.13",
-    "@invisi-labs/prover": "workspace:1.3.13",
-    "@invisi-labs/sdk": "workspace:1.3.13",
+    "@invisi-labs/protocol": "workspace:1.3.14",
+    "@invisi-labs/prover": "workspace:1.3.14",
+    "@invisi-labs/sdk": "workspace:1.3.14",
     "ethers": "6.17.0",
-    "@invisi-labs/session": "workspace:1.3.13",
-    "@invisi-labs/primitives": "workspace:1.3.13",
-    "@invisi-labs/payment-router": "workspace:1.3.13"
+    "@invisi-labs/session": "workspace:1.3.14",
+    "@invisi-labs/primitives": "workspace:1.3.14",
+    "@invisi-labs/payment-router": "workspace:1.3.14"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

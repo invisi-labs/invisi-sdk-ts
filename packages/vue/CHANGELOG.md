@@ -1,5 +1,9 @@
 # @invisi-labs/vue
 
+## 1.3.14
+
+- Align exact sibling dependencies with the fixed SDK 1.3.14 release group. Existing integration interfaces are unchanged.
+
 ## 1.3.13
 
 - Update the SDK and session dependencies to 1.3.13. Vue bindings are unchanged.

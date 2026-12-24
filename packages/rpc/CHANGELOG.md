@@ -1,5 +1,9 @@
 # @invisi-labs/rpc
 
+## 1.3.14
+
+- Add compact event pages and interval scanning with bounded cursor recovery, strict event/coverage validation and explicit anchor-conflict errors. Preserve deployment pins and the distinction between trusted index observations and independent chain validation.
+
 ## 1.3.13
 
 - Update the primitives and protocol dependencies to 1.3.13. RPC methods and wire formats are unchanged.

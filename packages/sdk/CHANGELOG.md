@@ -1,5 +1,9 @@
 # @invisi-labs/sdk
 
+## 1.3.14
+
+- Reuse fixed-anchor chain checks across bounded Ethers nullifier reads while preserving submission-reader lifetime and canonical fences. Align exact sibling dependencies with the 1.3.14 release group.
+
 ## 1.3.13
 
 - Update the primitives, protocol, prover and RPC dependencies to 1.3.13. The public SDK API is unchanged.

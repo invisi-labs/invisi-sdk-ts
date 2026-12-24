@@ -1,5 +1,9 @@
 # @invisi-labs/session
 
+## 1.3.14
+
+- Add compact public-history scans, fork reconciliation and incremental wallet inventory verification. Reuse validated coverage, coalesce missing history ranges and restore affected operation reservations before recovering balances, while retaining live submission fences and receipt-mode compatibility.
+
 ## 1.3.13
 
 - Update the SDK, primitives, protocol and RPC dependencies to 1.3.13. Session behavior and storage formats are unchanged.
