@@ -7,6 +7,9 @@ export interface ProtocolRpcReader {
     getBlockByTag?(
         tag: import("@invisi-labs/protocol").FinalityTag
     ): Promise<CanonicalBlock | null>;
+    /** @internal Same-publisher trust is required before grouping compact proof requests. */
+    trustsCompactEvents?(client: import("./ProtocolRpcClient").ProtocolRpcClient): boolean;
+    getCanonicalBlocks?(numbers: readonly bigint[]): Promise<readonly CanonicalBlock[]>;
     getTrustedLatestBlock?(): Promise<CanonicalBlock>;
     isKnownRoot(
         context: DeploymentContext,

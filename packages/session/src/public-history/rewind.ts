@@ -1,3 +1,4 @@
+import { rewindSpends } from "../history/spends";
 import { failDraft, localDraft } from "../inventory/reservations";
 import {
     creditReservationKey,
@@ -26,6 +27,7 @@ function truncate(
     from: bigint,
     anchor: Checkpoint | undefined
 ) {
+    rewindSpends(state, from);
     const prior = accountCoverage(state, deployment);
     const ranges = prior
         .filter((range) => range.fromBlock < from)

@@ -523,3 +523,32 @@ it("keeps a partially overlapping cache page intact during a joined refill", asy
     expect(snapshot.pages).toHaveLength(1);
     expect(snapshot.through?.number).toBe(12n);
 });
+
+it("authenticates compact discovery claims and deployment in one live numbered-header batch", async () => {
+    const { compactHeads } = await import("./compact");
+    const { client } = fixture([], 20, 10n);
+    const reader = new TrustedProvider(client, protocol.context);
+    vi.spyOn(reader, "getLatestBlockNumber").mockResolvedValue(25n);
+    const headers = vi
+        .spyOn(reader, "getDiscoveryHeaders")
+        .mockImplementation(async (_, numbers) => ({
+            blocks: numbers.map(block),
+            finalized: block(10n),
+        }));
+    const options = { reader, protocol, protocolRpc: client.withReader(reader) };
+    const heads = await compactHeads(options);
+    expect(headers).toHaveBeenCalledWith(protocol.context, [20n, 25n, 10n], protocol);
+    expect(heads.indexedHead).toEqual(block(20n));
+    expect(heads.knownHead).toEqual(block(25n));
+    expect(heads.verifiedFinalized).toEqual(block(10n));
+    headers.mockResolvedValueOnce({
+        blocks: [block(20n), block(25n), block(10n)],
+        finalized: { ...block(10n), hash: hash(99) },
+    });
+    await expect(compactHeads(options)).rejects.toThrow(/finalized/);
+    headers.mockResolvedValueOnce({
+        blocks: [block(25n), block(20n), block(10n)],
+        finalized: block(10n),
+    });
+    await expect(compactHeads(options)).rejects.toThrow(/canonical/);
+});

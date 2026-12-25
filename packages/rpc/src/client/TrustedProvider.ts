@@ -1,3 +1,4 @@
+import { sameCanonicalBlock } from "@invisi-labs/protocol";
 import type { Address, Hex } from "@invisi-labs/primitives";
 import { encodeRlp, toBeHex } from "ethers/utils";
 import { getAddress } from "ethers/address";
@@ -27,6 +28,11 @@ function bytes(value: unknown): Hex {
         "invalid trusted bytes"
     );
     return value as Hex;
+}
+function booleanWord(value: unknown) {
+    const n = BigInt(word(value));
+    check(n === 0n || n === 1n, "noncanonical trusted boolean");
+    return n === 1n;
 }
 function quantity(value: unknown): bigint {
     check(
@@ -229,6 +235,147 @@ export class TrustedProvider implements ChainReader {
         }
         return blocks;
     }
+    /** @internal Live compact discovery reads only. Do not cache for submission. */
+    async getDiscoveryHeaders(
+        scope: DeploymentContext,
+        numbers: readonly bigint[],
+        binding?: import("../bindings/client/Protocol").Protocol
+    ) {
+        this.context(scope);
+        check(numbers.length > 0 && numbers.length <= 17, "invalid discovery header count");
+        const heights = [...numbers];
+        const { protocol, registry, chainId } = this.#client.trustedDeployment(scope);
+        const highest = heights.reduce((a, b) => (a > b ? a : b));
+        const block = blockTag(highest);
+        const target = { address: protocol.address, block };
+        const rows = await this.#readBatch([
+            { kind: "header", block: "finalized" },
+            ...heights.map((n) => ({ kind: "header", block: blockTag(n) })),
+            ...(binding
+                ? [
+                      { kind: "code", ...target },
+                      { kind: "call", ...target, data: abi.encodeFunctionData("VERSION") },
+                      ...(registry
+                          ? [
+                                {
+                                    kind: "call",
+                                    ...target,
+                                    data: abi.encodeFunctionData("addressRegistry"),
+                                },
+                                { kind: "code", block, address: registry.address },
+                            ]
+                          : []),
+                  ]
+                : []),
+        ]);
+        if (binding) {
+            // Use the same version, runtime and registry checks as the ordinary
+            // deployment path. These reads are scoped to this discovery only.
+            check(highest >= protocol.fromBlock, "compact before deployment");
+            const facts = rows.splice(heights.length + 1);
+            await binding.validateDeployment({
+                getChainId: async () => chainId,
+                getCode: async (address: Address) => {
+                    if (address === protocol.address) return bytes(facts[0]!.data);
+                    check(registry && address === registry.address, "compact registry mismatch");
+                    return bytes(facts[3]!.data);
+                },
+                getProtocolVersion: async () => BigInt(word(facts[1]!.data)),
+                getProtocolAddressRegistry: async () =>
+                    getAddress(
+                        abi.decodeFunctionResult("addressRegistry", word(facts[2]!.data))[0]
+                    ) as Address,
+            });
+        }
+        const first = rows.shift()!;
+        const finalized = first.header == null ? null : header(first.header, first.headerHash);
+        const blocks = rows.map((r, index) => {
+            const block = header(r.header, r.headerHash);
+            check(block.number === heights[index], "trusted header number mismatch");
+            return block;
+        });
+        return { blocks, finalized };
+    }
+
+    /** Pin the runtime and selected facts to a single ephemeral fee estimate. */
+    async previewNoteFacts(
+        scope: DeploymentContext,
+        roots: readonly { treeId: bigint; root: Hex }[],
+        nullifiers: readonly Hex[],
+        at?: CanonicalBlock
+    ) {
+        this.context(scope);
+        const protocol = this.#client.trustedDeployment(scope).protocol;
+        const rootCalls = roots.map(({ treeId, root }) => {
+            check(treeId > 0n && treeId <= BigInt(Number.MAX_SAFE_INTEGER), "invalid preview tree");
+            return abi.encodeFunctionData("rootHistory", [treeId, word(root)]);
+        });
+        const calls = [
+            ...rootCalls,
+            ...nullifiers.map((n) => abi.encodeFunctionData("isNullifierSpent", [word(n)])),
+        ];
+        const anchor = at && { ...at };
+        const block = anchor
+            ? await this.getBlock(anchor.number)
+            : await this.getTrustedLatestBlock();
+        check(!anchor || sameCanonicalBlock(block, anchor), "preview anchor mismatch");
+        check(block.number >= protocol.fromBlock, "preview before deployment");
+        const target = { address: protocol.address, block: blockTag(block.number) };
+        const rows = await this.readChunks([
+            { kind: "code", ...target },
+            ...calls.map((data) => ({ kind: "call", ...target, data })),
+        ]);
+        check(
+            keccak256(bytes(rows.shift()!.data)) === protocol.runtimeCodeHash,
+            "preview runtime mismatch"
+        );
+        const values = rows.map((r) => booleanWord(r.data));
+        check(
+            sameCanonicalBlock(block, await this.getBlock(block.number)),
+            "preview anchor changed"
+        );
+        return {
+            block,
+            known: values.slice(0, rootCalls.length),
+            spent: values.slice(rootCalls.length),
+        };
+    }
+
+    private async readChunks(requests: readonly unknown[]) {
+        const rows: Record<string, unknown>[] = [];
+        for (let i = 0; i < requests.length; i += 240)
+            rows.push(...(await this.#readBatch(requests.slice(i, i + 240))));
+        return rows;
+    }
+
+    /** @internal Group only the nullifiers used in a trusted compact inventory audit. */
+    async getCompactSpent(
+        scope: DeploymentContext,
+        nullifiers: readonly Hex[],
+        block: CanonicalBlock
+    ) {
+        this.context(scope);
+        if (!nullifiers.length) return [];
+        const anchor = { ...block };
+        const calls = nullifiers.map((n) => ({
+            kind: "call",
+            address: this.#scope.protocolAddress,
+            block: blockTag(anchor.number),
+            data: abi.encodeFunctionData("isNullifierSpent", [word(n)]),
+        }));
+        check(
+            sameCanonicalBlock(anchor, await this.getBlock(anchor.number)),
+            "trusted spent block mismatch"
+        );
+        const rows = await this.readChunks(calls);
+        const spent = rows.map((r) => booleanWord(r.data));
+        check(
+            sameCanonicalBlock(anchor, await this.getBlock(anchor.number)),
+            "trusted spent block changed"
+        );
+        return spent;
+    }
+
     async getTrustedLatestBlock() {
         const block = await this.getBlockByTag("latest");
         check(block, "trusted header not found");
@@ -383,6 +530,40 @@ export class TrustedProvider implements ChainReader {
         if (r.transaction == null) return null;
         const { decodeTrustedTransaction } = await import("./trusted-transaction");
         return decodeTrustedTransaction(r.transaction, hash);
+    }
+    /** Resolve the transaction-wide charge only on demand, bound to the scanned block. */
+    async getTransactionGas(hash: Hex, block: Pick<CanonicalBlock, "number" | "hash">) {
+        const id = word(hash);
+        const { number, hash: blockHash } = block;
+        const [tx, result] = await this.#readBatch([
+            { kind: "transaction", transactionHash: id },
+            { kind: "receipt", transactionHash: id },
+        ]);
+        check(
+            tx && tx.pending === false && tx.transaction && result?.receipt,
+            "missing mined gas facts"
+        );
+        const { verifiedSignedTransaction } = await import("./trusted-transaction");
+        const signed = verifiedSignedTransaction(tx.transaction, id);
+        const receipt = result.receipt as Record<string, unknown>;
+        const used = quantity(receipt.gasUsed);
+        const price = quantity(receipt.effectiveGasPrice);
+        const max = signed.maxFeePerGas ?? signed.gasPrice;
+        check(
+            signed.chainId === this.#scope.chainId &&
+                getAddress(tx.transactionFrom as string) === signed.from &&
+                word(receipt.transactionHash) === id &&
+                word(receipt.blockHash) === word(blockHash) &&
+                quantity(receipt.blockNumber) === number &&
+                quantity(receipt.status) === 1n &&
+                used > 0n &&
+                used <= signed.gasLimit &&
+                max !== null &&
+                price <= max &&
+                used * price < 1n << 256n,
+            "inconsistent transaction gas"
+        );
+        return { payer: signed.from as Address, cost: used * price };
     }
     async getReceipt(hash: Hex): Promise<CanonicalReceipt | null> {
         const r = await this.#read({ kind: "receipt", transactionHash: word(hash) });

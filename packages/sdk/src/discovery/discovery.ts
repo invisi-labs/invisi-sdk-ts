@@ -1,4 +1,4 @@
-import { extractNoteOutputs } from "./note-operations";
+import { extractNoteOperations } from "./note-operations";
 import { DeliveryAuthenticationError, validateDeliveryCiphertext } from "@invisi-labs/primitives";
 import type { authenticatedDecryptor } from "@invisi-labs/primitives";
 import type { Address, Hex } from "@invisi-labs/protocol/contracts";
@@ -102,6 +102,16 @@ export function extractDeliveryCandidates(
     context: DiscoveryContext,
     confirmedThrough: bigint
 ): DeliveryCandidate[] {
+    return extractDiscoveryFacts(logs, context, confirmedThrough).deliveries;
+}
+
+/** Deliveries and spends share the same operation ID, insertion and aggregate checks.
+ * Includes withdrawals without any private outputs. */
+export function extractDiscoveryFacts(
+    logs: readonly DeliveryEventLog[],
+    context: DiscoveryContext,
+    confirmedThrough: bigint
+) {
     contextCheck(context);
     check(confirmedThrough >= 0n, "invalid confirmed height");
     const relevant = logs.filter(
@@ -236,17 +246,12 @@ export function extractDeliveryCandidates(
             "Credit outputs have no matching insertion batch"
         );
     };
-    for (const group of extractNoteOutputs(relevant, context)) {
+    const operations = extractNoteOperations(relevant, context);
+    for (const op of operations) {
+        const group = op.output;
+        if (!group) continue;
         group.commitments.forEach((c, i) =>
-            add(
-                group.log,
-                group.tree,
-                group.start + i,
-                c,
-                "funds",
-                group.deliveries[i],
-                group.token
-            )
+            add(group.log, group.tree, group.start + i, c, "funds", group.deliveries[i], op.token)
         );
     }
     for (const log of relevant) {
@@ -343,7 +348,31 @@ export function extractDeliveryCandidates(
             });
         }
     }
-    return [...results.values()];
+    const spends = operations
+        .filter((op) => op.nullifiers.length)
+        .map((op) => ({
+            ...metadata(op.log),
+            operationId: op.id,
+            tokenAddress: op.token.toLowerCase() as Hex,
+            inputs: op.nullifiers,
+            outputs: op.output?.commitments ?? [],
+            terms: {
+                fee: op.feeAmount,
+                feeRecipient: op.feeRecipient.toLowerCase() as Hex,
+                ...(op.deposit
+                    ? { deposit: { payer: op.payer.toLowerCase() as Hex, amount: op.deposit } }
+                    : {}),
+                ...(op.withdrawal
+                    ? {
+                          withdrawal: {
+                              recipient: op.recipient.toLowerCase() as Hex,
+                              amount: op.withdrawal,
+                          },
+                      }
+                    : {}),
+            },
+        }));
+    return { deliveries: [...results.values()], spends };
 }
 export interface DiscoveredNote extends Omit<DeliveryCandidate, "delivery" | "role"> {
     note: Note;

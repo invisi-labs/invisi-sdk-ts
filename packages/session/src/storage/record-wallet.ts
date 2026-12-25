@@ -314,6 +314,8 @@ export class RecordWalletPersistence {
                       );
                   });
         const valid =
+            (state.spendIndex === decoded.spendIndex ||
+                equalRecord(state.spendIndex, decoded.spendIndex)) &&
             bytesToHex(serializeRecord(state.preparationSnapshot)) ===
                 bytesToHex(serializeRecord(decoded.preparationSnapshot)) &&
             fields.every((field) => decoded[field] === state[field]) &&

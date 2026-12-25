@@ -10,7 +10,12 @@ import {
     type ProtocolRpcClient,
     type Protocol,
 } from "@invisi-labs/rpc";
-import { extractDeliveryCandidates, type DeliveryEventLog } from "@invisi-labs/sdk/session-support";
+import type { TrustedProvider } from "@invisi-labs/rpc/trusted-provider";
+import {
+    preparationDeployment,
+    extractDeliveryCandidates,
+    type DeliveryEventLog,
+} from "@invisi-labs/sdk/session-support";
 import type { WalletState, WalletScope, WalletStore } from "../storage/state";
 import type { PublicHistory } from "./history";
 import { headerHashes } from "./checkpoints";
@@ -36,6 +41,29 @@ export function historySource(
         reader.trustsCompactEvents(provider)
         ? "compact"
         : "receipts";
+}
+
+/** Only a same-publisher reader pinned to this exact deployment may group private queries. */
+export function compactPublisher({
+    reader,
+    protocolRpc,
+    protocol,
+}: Pick<PublicHistory["options"], "protocol" | "reader" | "protocolRpc">) {
+    const trusted = reader as TrustedProvider;
+    const rpc = protocolRpc as ProtocolRpcClient;
+    if (
+        typeof trusted.trustsCompactEvents !== "function" ||
+        !trusted.trustsCompactEvents(rpc) ||
+        typeof rpc.trustedDeployment !== "function" ||
+        typeof trusted.getDiscoveryHeaders !== "function"
+    )
+        return;
+    if (
+        preparationDeployment(rpc.trustedDeployment(protocol.context)) !==
+        preparationDeployment(protocol.deployment)
+    )
+        throw Error("compact publisher deployment mismatch");
+    return { reader: trusted, rpc };
 }
 
 /** No overlap with an indexed interval. Transport errors are separate. */
@@ -73,50 +101,70 @@ export async function compactHeads(
             : pinnedEnd;
     if (maximum !== undefined && (typeof maximum !== "bigint" || maximum < 0n))
         throw Error("Invalid compact chain head");
-    const status =
-        "getCompactHistoryStatus" in protocolRpc &&
-        typeof protocolRpc.getCompactHistoryStatus === "function"
-            ? await (protocolRpc as ProtocolRpcClient).getCompactHistoryStatus(
-                  protocol.context,
-                  maximum,
-                  signal ? { signal } : {}
-              )
-            : await protocolRpc.getStatus(protocol.context, signal ? { signal } : {});
+    const trusted = compactPublisher({ reader, protocolRpc, protocol });
+    const status = trusted
+        ? await trusted.rpc.getCompactHistoryClaims(protocol.context, signal ? { signal } : {})
+        : "getCompactHistoryStatus" in protocolRpc &&
+            typeof protocolRpc.getCompactHistoryStatus === "function"
+          ? await (protocolRpc as ProtocolRpcClient).getCompactHistoryStatus(
+                protocol.context,
+                maximum,
+                signal ? { signal } : {}
+            )
+          : await protocolRpc.getStatus(protocol.context, signal ? { signal } : {});
     const claimed = status.indexedHead;
     if (!claimed) throw new CompactHistoryPendingError();
     const height = maximum !== undefined && maximum < claimed.number ? maximum : claimed.number;
-    const indexedHead = await reader.getBlock(height);
+    const finalized = status.finality?.finalized;
+    const heights = [
+        ...new Set([
+            height,
+            ...(maximum !== undefined && maximum > height ? [maximum] : []),
+            ...(finalized?.status === "available" &&
+            finalized.block &&
+            (maximum === undefined || finalized.block.number <= maximum)
+                ? [finalized.block.number]
+                : []),
+        ]),
+    ];
+    const discovery = await trusted?.reader.getDiscoveryHeaders(
+        protocol.context,
+        heights,
+        protocol
+    );
+    signal?.throwIfAborted();
+    const live = (n: bigint) =>
+        discovery ? discovery.blocks[heights.indexOf(n)]! : reader.getBlock(n);
+    const indexedHead = await live(height);
     if (
         indexedHead.number !== height ||
         (height === claimed.number && !sameCanonicalBlock(indexedHead, claimed))
     )
         throw Error("Protocol RPC indexed head is not canonical");
-    const knownHead =
-        maximum !== undefined && maximum > height ? await reader.getBlock(maximum) : indexedHead;
+    const knownHead = maximum !== undefined && maximum > height ? await live(maximum) : indexedHead;
     if (maximum !== undefined && knownHead.number !== maximum)
         throw Error("Wrong compact chain head");
     // Authenticate only the finalized claim from this same status response.
     // A publisher-pinned reader shares the issuer; independent readers must
     // also authorize the height with their own native tag.
     let verifiedFinalized: CanonicalBlock | undefined;
-    const finalized = status.finality?.finalized;
     if (
         finalized?.status === "available" &&
         finalized.block &&
         (maximum === undefined || finalized.block.number <= maximum)
     ) {
         const candidate = finalized.block;
-        const trusted =
-            "trustsCompactEvents" in reader &&
-            typeof reader.trustsCompactEvents === "function" &&
-            reader.trustsCompactEvents(protocolRpc);
-        const primary = trusted
-            ? candidate
-            : await reader.getBlockByTag?.("finalized").catch(() => null);
+        const primary = discovery
+            ? discovery.finalized
+            : "trustsCompactEvents" in reader &&
+                typeof reader.trustsCompactEvents === "function" &&
+                reader.trustsCompactEvents(protocolRpc)
+              ? candidate
+              : await reader.getBlockByTag?.("finalized").catch(() => null);
         signal?.throwIfAborted();
         if (primary && primary.number >= candidate.number) {
             const canonical =
-                candidate.number === height ? indexedHead : await reader.getBlock(candidate.number);
+                candidate.number === height ? indexedHead : await live(candidate.number);
             if (
                 !sameCanonicalBlock(canonical, candidate) ||
                 (primary.number === candidate.number && !sameCanonicalBlock(canonical, primary))
@@ -177,6 +225,7 @@ export async function* compactPages(
     signal?: AbortSignal
 ): AsyncGenerator<PublicHistoryPage> {
     const rpc = provider as ProtocolRpcClient;
+    const trusted = compactPublisher({ reader, protocol, protocolRpc: provider });
     const forward = range.direction === "forward";
     const options = signal ? { signal } : {};
     let expected = forward ? range.fromBlock : range.blockHash ? range.toBlock : undefined;
@@ -240,7 +289,7 @@ export async function* compactPages(
                 headers[0]!.number !== from ||
                 block.number !== through ||
                 (through === anchor.number && !sameCanonicalBlock(block, anchor)) ||
-                (await reader.getChainId()) !== protocol.context.chainId ||
+                (!trusted && (await reader.getChainId()) !== protocol.context.chainId) ||
                 !sameCanonicalBlock(anchor, await reader.getBlock(anchor.number))
             )
                 throw Error("Compact history changed during synchronization");
@@ -279,7 +328,7 @@ export async function retainCompactTarget(
         return base;
     const { reader } = history.options;
     if (
-        (await reader.getChainId()) !== scope.chainId ||
+        (!compactPublisher(history.options) && (await reader.getChainId()) !== scope.chainId) ||
         !sameCanonicalBlock(indexedHead, await reader.getBlock(indexedHead.number))
     )
         throw Error("Compact target changed during observation");

@@ -1,3 +1,4 @@
+import { sameCanonicalBlock } from "@invisi-labs/protocol";
 import {
     completeEvents,
     eventParams,
@@ -53,6 +54,8 @@ import {
     ProtocolRpcConnectionOptions,
     ProtocolRpcReader,
 } from "./options";
+
+const MAX_BATCH_CALLS = 20;
 
 export class ProtocolRpcClient implements ProtocolDataProvider {
     readonly #options: ProtocolRpcClientOptions;
@@ -120,6 +123,13 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
             );
         };
     }
+    /** @internal Immutable pins, available only on explicitly trusted deployments. */
+    trustedDeployment(context: DeploymentContext) {
+        if (!this.#explicitDeployment)
+            throw Error("trusted provider requires explicit deployment pins");
+        this.context(context);
+        return this.deployment;
+    }
     /** @internal Historical full-header transport, authenticated against all explicit pins. */
     trustedBlockHeaders(context: DeploymentContext) {
         if (!this.#explicitDeployment)
@@ -172,57 +182,70 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
         return async (requests: readonly unknown[]): Promise<Record<string, unknown>[]> => {
             if (requests.length > 256) invalid("trusted batch requires at most 256 requests");
             const output: Record<string, unknown>[] = [];
-            const url = new URL(this.#options.url);
-            const path = url.pathname.replace(/\/$/, "");
-            if (path.endsWith("/v1")) url.pathname = `${path}/chains/${this.deployment.chainId}`;
-            for (let offset = 0; offset < requests.length; offset += 20) {
-                const batch = requests.slice(offset, offset + 20).map((request) => ({
-                    jsonrpc: "2.0",
-                    id: this.#nextId++,
-                    method: "invisi_readChainState",
-                    params: [request],
-                }));
-                const raw = await requestJson(
-                    { ...this.#options, url: url.href },
-                    { method: "POST", body: JSON.stringify(batch) }
+            for (let offset = 0; offset < requests.length; offset += MAX_BATCH_CALLS) {
+                const rows = await this.rpcBatch(
+                    "invisi_readChainState",
+                    requests.slice(offset, offset + MAX_BATCH_CALLS).map((request) => [request])
                 );
-                if (
-                    !Array.isArray(raw) ||
-                    raw.length !== batch.length ||
-                    JSON.stringify(raw).length > 16 * 1024 * 1024
-                )
-                    invalid("Invalid JSON-RPC batch response");
-                const expected = new Set(batch.map((request) => request.id));
-                const values = new Map<number, Record<string, unknown>>();
-                for (const entry of list(raw)) {
-                    const body = object(entry);
-                    if (
-                        body.jsonrpc !== "2.0" ||
-                        typeof body.id !== "number" ||
-                        !expected.delete(body.id) ||
-                        Object.hasOwn(body, "result") === Object.hasOwn(body, "error")
-                    )
-                        invalid("Invalid JSON-RPC batch response envelope");
-                    if (Object.hasOwn(body, "error")) {
-                        const error = object(body.error);
-                        if (
-                            typeof error.code !== "number" ||
-                            !Number.isSafeInteger(error.code) ||
-                            typeof error.message !== "string"
-                        )
-                            invalid("Invalid JSON-RPC error");
-                        throw new ProtocolRpcError(
-                            "Protocol RPC returned an error",
-                            "rpc",
-                            error.code as number
-                        );
-                    }
-                    values.set(body.id as number, this.validateTrustedChainState(body.result));
-                }
-                output.push(...batch.map((request) => values.get(request.id)!));
+                output.push(...rows.map((row) => this.validateTrustedChainState(row)));
             }
             return output;
         };
+    }
+
+    private async rpcBatch(
+        method: "invisi_readChainState" | "invisi_getMembership",
+        params: readonly unknown[][]
+    ): Promise<unknown[]> {
+        if (!params.length || params.length > MAX_BATCH_CALLS)
+            invalid("Invalid JSON-RPC batch size");
+        const url = new URL(this.#options.url);
+        const path = url.pathname.replace(/\/$/, "");
+        if (path.endsWith("/v1")) url.pathname = `${path}/chains/${this.deployment.chainId}`;
+        const batch = params.map((args) => ({
+            jsonrpc: "2.0",
+            id: this.#nextId++,
+            method,
+            params: args,
+        }));
+        const raw = await requestJson(
+            { ...this.#options, url: url.href },
+            { method: "POST", body: JSON.stringify(batch) }
+        );
+        if (
+            !Array.isArray(raw) ||
+            raw.length !== batch.length ||
+            JSON.stringify(raw).length > 16 * 1024 * 1024
+        )
+            invalid("Invalid JSON-RPC batch response");
+        const expected = new Set(batch.map((request) => request.id));
+        const values = new Map<number, unknown>();
+        for (const entry of list(raw)) {
+            const body = object(entry);
+            if (
+                body.jsonrpc !== "2.0" ||
+                typeof body.id !== "number" ||
+                !expected.delete(body.id) ||
+                Object.hasOwn(body, "result") === Object.hasOwn(body, "error")
+            )
+                invalid("Invalid JSON-RPC batch response envelope");
+            if (Object.hasOwn(body, "error")) {
+                const error = object(body.error);
+                if (
+                    typeof error.code !== "number" ||
+                    !Number.isSafeInteger(error.code) ||
+                    typeof error.message !== "string"
+                )
+                    invalid("Invalid JSON-RPC error");
+                throw new ProtocolRpcError(
+                    "Protocol RPC returned an error",
+                    "rpc",
+                    error.code as number
+                );
+            }
+            values.set(body.id as number, body.result);
+        }
+        return batch.map((request) => values.get(request.id));
     }
 
     private get reader(): ProtocolRpcReader {
@@ -416,6 +439,19 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
         options: { signal?: AbortSignal } = {}
     ) {
         return (await this.getCompactHistoryStatus(context, maximum, options)).indexedHead;
+    }
+
+    /** @internal Unauthenticated heights for planning one live discovery-header batch.
+     * The caller must compare every accepted claim with its numbered header. */
+    async getCompactHistoryClaims(
+        context: DeploymentContext,
+        options: { signal?: AbortSignal } = {}
+    ) {
+        const status = await this.readStatusMetadata(context, options);
+        return {
+            indexedHead: status.indexedHead === null ? null : blockReference(status.indexedHead),
+            finality: status.finality === undefined ? undefined : parseFinality(status.finality),
+        };
     }
 
     /** @internal Use one status snapshot. The session must authenticate the
@@ -1013,11 +1049,14 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
         compact: boolean
     ): Promise<Membership[]> {
         this.context(context);
+        context = { ...context };
         if (inputs.length > 256) invalid("Membership batch exceeds 256 inputs");
         // Detach caller-owned requests before the first asynchronous boundary.
         const requests = inputs.map((input) => {
             if (
+                typeof input.treeId !== "bigint" ||
                 input.treeId <= 0n ||
+                input.treeId > BigInt(Number.MAX_SAFE_INTEGER) ||
                 !Number.isSafeInteger(input.leafIndex) ||
                 input.leafIndex < 0 ||
                 input.leafIndex >= 2 ** TREE_DEPTH
@@ -1044,6 +1083,12 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
         block = structuredClone(block);
         let head: CanonicalBlock | null = null;
         if (compact) {
+            if (
+                block.number < this.deployment.protocol.fromBlock ||
+                block.number > BigInt(Number.MAX_SAFE_INTEGER) ||
+                !BigInt(hash(block.hash))
+            )
+                invalid("Invalid compact membership block");
             head = await this.getCompactHistoryHead(context, block.number);
             if (!head) return invalid("Compact membership index unavailable");
         } else await this.getIndexedHead(context);
@@ -1091,8 +1136,8 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
             }
             return result;
         };
-        const read = async (input: (typeof requests)[number]): Promise<Membership> => {
-            const leaf = input.commitment;
+        type Input = (typeof requests)[number];
+        const selectRoot = async (input: Input) => {
             const tree = trees.get(input.treeId)!;
             const pinnedRoot = tree.root;
             const roots = (await rootsFor(input.treeId))
@@ -1128,14 +1173,27 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
                 }
             }
             if (!selected) return invalid("No chain-known indexed membership root is available");
+            return selected;
+        };
+        type Root = Awaited<ReturnType<typeof selectRoot>>;
+        const selectedRoots = new Map<bigint, Promise<Root>>();
+        const select = (input: Input) => {
+            let selected = selectedRoots.get(input.treeId);
+            if (!selected) {
+                selected = selectRoot(input);
+                selectedRoots.set(input.treeId, selected);
+            }
+            return selected;
+        };
+        const params = (input: Input, selected: Root) => [
+            numeric(input.treeId),
+            input.leafIndex,
+            selected.root,
+        ];
+        const verify = async (input: Input, selected: Root, raw: unknown): Promise<Membership> => {
             const root = selected.root;
-            const result = object(
-                await this.rpc("invisi_getMembership", [
-                    numeric(input.treeId),
-                    input.leafIndex,
-                    root,
-                ])
-            );
+            const leaf = input.commitment;
+            const result = object(raw);
             const anchor = object(result.anchor);
             if (
                 integer(anchor.treeId) !== input.treeId ||
@@ -1185,12 +1243,57 @@ export class ProtocolRpcClient implements ProtocolDataProvider {
             };
         };
         const results: Membership[] = new Array(requests.length);
+        // Grouping paths discloses their association. Only the explicitly pinned
+        // publisher already trusted for compact discovery can opt into this.
+        const reader = this.reader;
+        if (
+            compact &&
+            this.#explicitDeployment &&
+            reader.trustsCompactEvents?.(this) &&
+            reader.getCanonicalBlocks
+        ) {
+            for (let start = 0; start < requests.length; start += MAX_BATCH_CALLS) {
+                const chunk = requests.slice(start, start + MAX_BATCH_CALLS);
+                const roots: Root[] = [];
+                for (const input of chunk) roots.push(await select(input));
+                const args = chunk.map((input, i) => params(input, roots[i]!));
+                const rows =
+                    args.length === 1
+                        ? [await this.rpc("invisi_getMembership", args[0]!)]
+                        : await this.rpcBatch("invisi_getMembership", args);
+                for (const [i, input] of chunk.entries())
+                    results[start + i] = await verify(input, roots[i]!, rows[i]);
+            }
+            // Re-read the index, observation and every root anchor live after all proofs.
+            const expected = new Map<bigint, CanonicalBlock>();
+            for (const anchor of [head!, canonical, ...usedAnchors.values()]) {
+                const prior = expected.get(anchor.number);
+                if (prior && !sameCanonicalBlock(prior, anchor))
+                    invalid("Conflicting canonical membership anchors");
+                expected.set(anchor.number, anchor);
+            }
+            const live = await reader.getCanonicalBlocks([...expected.keys()]);
+            if (
+                live.length !== expected.size ||
+                [...expected.values()].some(
+                    (anchor, i) => !live[i] || !sameCanonicalBlock(live[i]!, anchor)
+                )
+            )
+                invalid("RPC canonical membership anchor changed");
+            return results;
+        }
         let next = 0;
         await Promise.all(
             Array.from({ length: Math.min(4, requests.length) }, async () => {
                 while (next < requests.length) {
                     const index = next++;
-                    results[index] = await read(requests[index]!);
+                    const input = requests[index]!;
+                    const root = await select(input);
+                    results[index] = await verify(
+                        input,
+                        root,
+                        await this.rpc("invisi_getMembership", params(input, root))
+                    );
                 }
             })
         );

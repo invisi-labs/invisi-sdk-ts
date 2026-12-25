@@ -33,6 +33,7 @@ function key(method: string, args: unknown[]) {
 
 /** Transient authenticated public facts; owned records alone are copied into private storage. */
 export class PreparationCapture {
+    constructor(private readonly preview?: PreparationCapture) {}
     anchor?: CanonicalBlock;
     readonly #values = new Map<string, unknown>();
     readonly #memberships = new Map<string, Membership>();
@@ -46,6 +47,7 @@ export class PreparationCapture {
         input: { treeId: bigint; leafIndex: number; commitment: Hex },
         proof: Membership
     ) {
+        this.preview?.rememberMembership(input, proof);
         const id = `${input.treeId}:${input.leafIndex}:${input.commitment}`;
         this.#memberships.delete(id);
         this.#memberships.set(id, structuredClone(proof));
@@ -130,8 +132,16 @@ export class PreparationCapture {
         });
     }
 }
-export function createPreparationCapture(): PreparationCapture | undefined {
-    return new PreparationCapture();
+// Retain only immutable proof paths in memory. Dynamic facts and operation
+// reads never cross the boundary from discovery or preview to preparation.
+const previewPaths = new WeakMap<object, PreparationCapture>();
+export function previewMemberships(wallet: object) {
+    let paths = previewPaths.get(wallet);
+    if (!paths) previewPaths.set(wallet, (paths = new PreparationCapture()));
+    return paths;
+}
+export function createPreparationCapture(wallet?: object): PreparationCapture | undefined {
+    return new PreparationCapture(wallet ? previewMemberships(wallet) : undefined);
 }
 
 const historyCaptures = new WeakMap<object, PreparationCapture>();

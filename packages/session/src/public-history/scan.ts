@@ -1,4 +1,5 @@
 import {
+    compactPublisher,
     compactHeads,
     compactTarget,
     CompactHistoryPendingError,
@@ -298,8 +299,25 @@ export async function scanAccount(
                 observation.indexedHead
             );
     }
-    const capture = settings.offline ? undefined : createPreparationCapture();
-    const normalReader = localReader(history, options.chainReader!, !!settings.offline);
+    // A state-only refresh is also used immediately before a payment. Keep it
+    // and any preparation snapshots on the transaction infrastructure.
+    const publisher =
+        history.source === "compact" && settings.inventoryOnly && !settings.offline && !stateOnly
+            ? compactPublisher(history.options)
+            : undefined;
+    const capture = settings.offline
+        ? undefined
+        : createPreparationCapture(publisher ? options.wallet : undefined);
+    const local = localReader(history, options.chainReader!, !!settings.offline);
+    const normalReader = publisher
+        ? new Proxy(local, {
+              get(target, key) {
+                  if (key === "isSpent")
+                      return publisher.reader.getCompactSpent.bind(publisher.reader);
+                  return Reflect.get(target, key);
+              },
+          })
+        : local;
     const reader = capture?.reader(normalReader, true, false) ?? normalReader;
     const deploymentReads = new Map<string, Promise<void>>();
     const receiving = options.wallet.getReceivingAddress();
@@ -323,8 +341,11 @@ export async function scanAccount(
             return active.decryptCredit(...args);
         },
     };
-    const memberships = publicProvider(history, options, !!settings.offline);
+    const memberships =
+        publisher?.rpc.compactMembershipProvider() ??
+        publicProvider(history, options, !!settings.offline);
     const updater = new WalletUpdater({
+        history,
         protocol: options.protocol,
         scope,
         store,
@@ -586,6 +607,7 @@ async function replayCredits(
                 : block,
         receiving = options.wallet.getReceivingAddress();
     const updater = new WalletUpdater({
+        history,
         protocol: options.protocol,
         scope,
         store,
@@ -683,6 +705,7 @@ export async function retryUnresolved(
     const deploymentReads = new Map<string, Promise<void>>();
     const receiving = options.wallet.getReceivingAddress();
     const updater = new WalletUpdater({
+        history,
         protocol: options.protocol,
         scope,
         store: options.store!,

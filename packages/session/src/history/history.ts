@@ -35,6 +35,9 @@ export interface WalletHistory {
     invalidated: boolean;
     /** Local construction records; not proof of a mined payment or funding identity. */
     outgoing: OutgoingHistoryEntry[];
+    /** Display-only wallet movement. Prefer local records for matching transaction/token pairs. */
+    recoveredSpends?: import("./spends").RecoveredSpend[];
+    repairFrom?: bigint;
     /** Authenticated incoming funds outputs, including already consumed ones. */
     incoming: IncomingHistoryEntry[];
 }

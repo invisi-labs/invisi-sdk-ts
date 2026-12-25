@@ -29,7 +29,7 @@ function signatureWord(value: unknown): Hex {
     check(n > 0n && n < 1n << 256n, "invalid trusted signature quantity");
     return toBeHex(n, 32) as Hex;
 }
-export function decodeTrustedTransaction(transaction: unknown, hash: Hex) {
+export function verifiedSignedTransaction(transaction: unknown, hash: Hex) {
     const raw = transaction as Record<string, unknown>;
     const tx = Transaction.from({
         type: Number(quantity(raw.type)),
@@ -75,6 +75,10 @@ export function decodeTrustedTransaction(transaction: unknown, hash: Hex) {
         tx.hash === word(hash) && raw.hash === hash && tx.from,
         "trusted transaction hash mismatch"
     );
+    return tx;
+}
+export function decodeTrustedTransaction(transaction: unknown, hash: Hex) {
+    const tx = verifiedSignedTransaction(transaction, hash);
     if (!tx.to) return null;
     return {
         transactionHash: word(hash),

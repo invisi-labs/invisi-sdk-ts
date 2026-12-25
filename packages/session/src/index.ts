@@ -35,6 +35,8 @@ export type {
 } from "./operations/operation-types";
 export * from "./wallet/WalletSession";
 
+export type { RecoveredSpend, SpendAmounts, SpendHistory } from "./history/spends";
+
 export type { RefreshOptions, RefreshResult } from "./sync/refresh";
 
 export type {

@@ -1,4 +1,8 @@
+import { readHistoryState, readSpendHistory, repairSpends } from "../history/spend-history";
+import { projectSpends, spentInputs } from "../history/spends";
 import { generateCreditGrantId, normalizeCreditGrantId } from "@invisi-labs/primitives";
+import { previewFee } from "./fee-preview";
+export type { FeePreview } from "./fee-preview";
 import { importSessionNotes } from "./collection";
 import type { NoteInput } from "@invisi-labs/sdk";
 import { scanStatus, fundsStatus } from "../sync/status";
@@ -67,6 +71,7 @@ export type SessionTransactionOptions = Omit<
 /** Wallet state and operations, with infrastructure and permissions explicitly injected. */
 export class WalletSession {
     readonly #options: WalletSessionInfrastructure;
+    readonly #previewStore: WalletSessionInfrastructure["store"];
     readonly #listeners = new Set<() => void>();
     readonly #sending = new Set<string>();
     #refreshQueue: Promise<unknown> = Promise.resolve();
@@ -172,6 +177,7 @@ export class WalletSession {
             }
         }
         this.#history = history;
+        this.#previewStore = options.store;
         const store = options.store && withObservedWrites(options.store, scopeKey);
         this.#options = {
             ...options,
@@ -425,35 +431,28 @@ export class WalletSession {
             : undefined;
         const store = this.#options.store;
         if (!store) throw new MissingCapabilityError("wallet store");
-        if (store.readRecords && store.readSummary) {
-            const state = await store.readSummary(this.scope);
-            state.notes = {};
-            state.operations = {};
-            for (const kind of ["notes", "operations"] as const) {
-                let cursor: string | undefined;
-                do {
-                    const page = await store.readRecords(this.scope, {
-                        kind,
-                        limit: 128,
-                        ...(cursor ? { cursor } : {}),
-                    });
-                    if (page.revision !== state.revision)
-                        throw Error("wallet history changed; retry");
-                    for (const item of page.items) {
-                        (state[kind] as Record<string, unknown>)[item.id] = item.value;
-                        if (item.canonical === "unknown")
-                            state.invalidated =
-                                "Historical record requires canonical reconciliation";
-                    }
-                    cursor = page.nextCursor;
-                } while (cursor);
-            }
-            return walletHistory(state, tokenAddress ? { tokenAddress } : {});
-        }
-        return walletHistory(
-            await store.readSnapshot(this.scope),
-            tokenAddress ? { tokenAddress } : {}
-        );
+        const { state } = await readHistoryState(store, this.scope, false);
+        const history = walletHistory(state, tokenAddress ? { tokenAddress } : {});
+        return Object.assign(history, projectSpends(state, await spentInputs(state), tokenAddress));
+    }
+
+    /** Display-only projection from current notes, including the private archive. */
+    async getRecoveredSpends(options: HistoryOptions = {}) {
+        const store = this.#options.store;
+        if (!store) throw new MissingCapabilityError("wallet store");
+        const token = options.tokenAddress ? (getAddress(options.tokenAddress) as Hex) : undefined;
+        return (await readSpendHistory(store, this.scope, token)).history;
+    }
+
+    /** Repair one compact page. Pass the returned height to resume until undefined. */
+    recoverSpendHistory(options: { fromBlock?: bigint; signal?: AbortSignal } = {}) {
+        const request = { ...options };
+        return this.queueScan(async () => {
+            const store = this.#options.store;
+            if (!store) throw new MissingCapabilityError("wallet store");
+            if (!this.#history) return;
+            return repairSpends(store, this.scope, this.#history, request);
+        });
     }
 
     async getHistoryPage(options: {
@@ -642,6 +641,26 @@ export class WalletSession {
                 await (await this.resume(record.id)).reconcile(signal ? { signal } : {});
         }
         return result;
+    }
+
+    /** Quote only. Never creates a reservation, a journal entry or a signing handle. */
+    async previewTransferFee(options: TransferPreparation) {
+        return prepareWithErrors("previewTransferFee", () =>
+            previewFee(this.runtime(options.tokenAddress), this.#previewStore!, this.#history, {
+                kind: "transfer",
+                options: structuredClone(options),
+            })
+        );
+    }
+
+    /** Quote only. Actual shield preparation selects its own funding nonce. */
+    async previewShieldFee(options: ShieldPreparation) {
+        return prepareWithErrors("previewShieldFee", () =>
+            previewFee(this.runtime(options.tokenAddress), this.#previewStore!, this.#history, {
+                kind: "shield",
+                options: structuredClone(options),
+            })
+        );
     }
 
     private preparation(runtime: OperationRuntime, snapshot?: PreparationSnapshot) {

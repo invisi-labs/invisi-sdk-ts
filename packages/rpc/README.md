@@ -91,6 +91,10 @@ const rpc = client.withReader(chainReader);
 
 Each response must match the complete deployment and `v1`/`1` version pins. Headers are bound to their encoded hash and requested number; receipts to their transaction and canonical header; signed transactions to their computed hash. The reader supports latest/safe/finalized blocks, code, restricted contract calls, funding nonces, roots, nullifier state and token balance/allowance reads. It exposes no chain transaction submission or generic Ethereum RPC transport. The service allowlist determines which contract calls are available.
 
+For compact history with this same pinned reader, the session groups selected membership queries into JSON-RPC batches of up to 20 calls per POST. This reveals the association between paths to that publisher. Standalone membership reads and independent readers continue to send separate path requests. Responses are matched by ID and checked against the leaf, path, selected root and live chain anchors. Any missing, duplicate, malformed or failed item rejects the entire read.
+
+Use `await chainReader.getTransactionGas(transactionHash, { number, hash })` when opening details for a scanned block. It returns the signed transaction payer and total gas cost in native base units. Count that cost once per transaction, even if several wallet movements share the hash.
+
 ## Contributing
 
 See the [contribution guidelines](../../README.md#contributing) for issues, pull requests, validation, and handling sensitive material.

@@ -1,5 +1,6 @@
 import {
     CompactHistoryPendingError,
+    compactPublisher,
     compactPages,
     compactHeads,
     compactObservation,
@@ -466,9 +467,12 @@ export class PublicHistory {
         const size = settings.pageSize ?? 100;
         if (!Number.isSafeInteger(size) || size < 1 || size > 256)
             throw Error("public page size must be 1..256");
-        await protocol.validateDeployment(this.#preparationCapture?.reader(reader) ?? reader);
-        const previous = await this.reconcile();
-        const { generation } = previous;
+        // Pinned discovery validates the deployment in the same batch as the
+        // numbered heads. Independent readers still authenticate separately.
+        const trusted = compactPublisher(this.options);
+        if (!trusted)
+            await protocol.validateDeployment(this.#preparationCapture?.reader(reader) ?? reader);
+        const prior = trusted ? undefined : await this.reconcile();
         // Pinning an endpoint must not force a read beyond the local reader.
         // Only automatic discovery can shorten the requested range.
         const observation =
@@ -480,6 +484,8 @@ export class PublicHistory {
                     ? { pinnedEnd: settings.toBlock }
                     : {}
             ));
+        const previous = prior ?? (await this.reconcile());
+        const { generation } = previous;
         const { indexedHead: head, knownHead } = observation;
         // Without a latest tag the pinned value is only a request bound.
         // Do not replace a newer observed head with a historical endpoint.

@@ -310,6 +310,12 @@ export async function confirmOperation(
                     checkedThrough: { number: spentBlock.number, hash: spentBlock.hash },
                 });
             }
+            // A confirmed input can be archived before compact discovery reaches
+            // this transaction. Preserve its association for the display index.
+            if (draft.compactHistory && fact.kind === "notes" && input) {
+                const index = (draft.spendIndex ??= { knownSpent: {}, entries: {} });
+                index.knownSpent[fact.nullifier.toLowerCase()] = input.commitment;
+            }
             if (fact.kind === "credits" && input) {
                 for (const other of Object.values(draft.credits)) {
                     if (other.commitment === input.commitment) {

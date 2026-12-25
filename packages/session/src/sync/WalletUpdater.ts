@@ -1,3 +1,5 @@
+import { indexSpends, pruneSpends } from "../history/spends";
+import type { PublicHistory } from "../public-history/history";
 import { inventoryChanges } from "./compact-inventory";
 import type { PreparationCapture } from "./preparation-capture";
 import { mergeCoverage } from "../public-history/coverage";
@@ -8,7 +10,7 @@ import type { CanonicalBlock, ProtocolDataProvider } from "@invisi-labs/protocol
 import type { Hex } from "@invisi-labs/protocol/contracts";
 import {
     decryptCandidates,
-    extractDeliveryCandidates,
+    extractDiscoveryFacts,
     readProtocolLogs,
     verifyMembership,
 } from "@invisi-labs/sdk/session-support";
@@ -71,13 +73,15 @@ async function bounded<T, R>(items: readonly T[], work: (item: T) => Promise<R>)
 /** Authenticates indexed candidates before updating private wallet state. */
 export class WalletUpdater extends InventoryProcessor {
     readonly #options: InventoryOptions & {
-        protocolRpc: Pick<ProtocolDataProvider, "getMembership">;
+        history?: PublicHistory;
+        protocolRpc: Pick<ProtocolDataProvider, "getMembership" | "getMemberships">;
         preparationCapture?: PreparationCapture;
     };
 
     constructor(
         options: InventoryOptions & {
-            protocolRpc: Pick<ProtocolDataProvider, "getMembership">;
+            history?: PublicHistory;
+            protocolRpc: Pick<ProtocolDataProvider, "getMembership" | "getMemberships">;
             preparationCapture?: PreparationCapture;
         }
     ) {
@@ -139,6 +143,7 @@ export class WalletUpdater extends InventoryProcessor {
                     );
                 }
             } else {
+                delete base.spendIndex;
                 base.notes = {};
                 base.credits = {};
             }
@@ -248,36 +253,50 @@ export class WalletUpdater extends InventoryProcessor {
                               ? 1
                               : a.leafIndex - b.leafIndex
                 );
-            for (const record of [...notes, ...credits]) {
-                signal?.throwIfAborted();
-                if (
-                    !options.compactHistory &&
-                    cachedPage?.verifiedPositions.includes(
+            // Only public leaf references cross the provider boundary. Verify each
+            // returned proof against its original position, including batched calls.
+            const provider = this.#options.protocolRpc;
+            const pending = [...notes, ...credits].filter(
+                (record) =>
+                    options.compactHistory ||
+                    !cachedPage?.verifiedPositions.includes(
                         historyPosition(record.treeId, record.leafIndex, record.commitment)
                     )
-                )
-                    continue;
-                // A historical compact page may predate every retained root. Authenticate
-                // the leaf at the canonical observation, without moving discovery forward.
-                const anchor = options.compactHistory ? observation : block;
-                const proof = await this.#options.protocolRpc.getMembership(
-                    context,
-                    record,
-                    anchor
-                );
-                const tokenAddress =
-                    "note" in record ? record.note.tokenAddress : record.state.note.tokenAddress;
-                await verifyMembership(
-                    reader,
-                    {
-                        ...context,
-                        tokenAddress: `0x${tokenAddress.toString(16).padStart(40, "0")}`,
-                    },
-                    anchor,
-                    record,
-                    proof
-                );
-                this.#options.preparationCapture?.rememberMembership(record, proof);
+            );
+            const anchor = options.compactHistory ? observation : block;
+            const width = options.compactHistory && provider.getMemberships ? 256 : 1;
+            for (let start = 0; start < pending.length; start += width) {
+                signal?.throwIfAborted();
+                const group = pending.slice(start, start + width);
+                const requests = group.map(({ treeId, leafIndex, commitment }) => ({
+                    treeId,
+                    leafIndex,
+                    commitment,
+                }));
+                const proofs =
+                    width > 1
+                        ? await provider.getMemberships!(context, requests, anchor)
+                        : [await provider.getMembership(context, requests[0]!, anchor)];
+                check(proofs.length === group.length, "invalid membership batch length");
+                for (const [i, record] of group.entries()) {
+                    signal?.throwIfAborted();
+                    const proof = proofs[i]!;
+                    const tokenAddress =
+                        "note" in record
+                            ? record.note.tokenAddress
+                            : record.state.note.tokenAddress;
+                    await verifyMembership(
+                        reader,
+                        {
+                            ...context,
+                            tokenAddress: `0x${tokenAddress.toString(16).padStart(40, "0")}`,
+                        },
+                        anchor,
+                        record,
+                        proof
+                    );
+                    this.#options.preparationCapture?.rememberMembership(record, proof);
+                }
             }
             const allNotes = {
                 ...base.notes,
@@ -340,6 +359,31 @@ export class WalletUpdater extends InventoryProcessor {
                 }
             }
             const spent = observations.map((item) => spentByNullifier.get(item.nullifier));
+            const { deliveries, spends } = extractDiscoveryFacts(logs, context, block.number);
+            const history = this.#options.history;
+            if (
+                history?.source === "compact" &&
+                cachedPage &&
+                !options.creditOnly &&
+                options.refreshState !== false
+            ) {
+                const known: Record<string, Hex> = {};
+                for (const item of observations)
+                    if (item.kind === "notes" && spentByNullifier.get(item.nullifier))
+                        known[item.nullifier] = allNotes[item.id]!.commitment;
+                const next =
+                    !reset && base.discoveryThrough
+                        ? base.discoveryThrough.number + 1n
+                        : protocol.deployment.protocol.fromBlock;
+                await indexSpends(
+                    base,
+                    history,
+                    spends,
+                    known,
+                    cachedPage.fromBlock > next,
+                    signal
+                );
+            }
             signal?.throwIfAborted();
             if ((await reader.getBlock(block.number)).hash !== block.hash)
                 throw new CanonicalConflict("Canonical block changed during update");
@@ -410,6 +454,7 @@ export class WalletUpdater extends InventoryProcessor {
                         !draft.invalidated;
                     this.reorgOperations(draft, retained);
                     delete draft.preparationSnapshot;
+                    delete draft.spendIndex;
                     draft.notes = {};
                     draft.credits = {};
                     if (!retained || options.compactRebuildCheckpoint) delete draft.observedThrough;
@@ -468,7 +513,6 @@ export class WalletUpdater extends InventoryProcessor {
                         draft.credits[id]!.grantStatus = status;
                         draft.credits[id]!.revoked = status === 2;
                     }
-                const deliveries = extractDeliveryCandidates(logs, context, block.number);
                 const unresolved = draft.unresolvedDeliveries ?? {};
                 const key = (c: (typeof deliveries)[number]) =>
                     `${c.transactionHash}:${c.treeId}:${c.leafIndex}:${c.role}`;
@@ -484,6 +528,7 @@ export class WalletUpdater extends InventoryProcessor {
                     if (options.compactHistory) draft.compactHistory = true;
                     else if (options.compactHistory === false) {
                         delete draft.compactHistory;
+                        delete draft.spendIndex;
                         delete draft.compactRebuildCheckpoint;
                     }
                     const target = options.compactIndexedHead;
@@ -590,6 +635,10 @@ export class WalletUpdater extends InventoryProcessor {
                     );
                     if (prefix) draft.discoveryThrough = { ...prefix.block };
                     else delete draft.discoveryThrough;
+                }
+                if (draft.compactHistory && base.spendIndex) {
+                    draft.spendIndex = base.spendIndex;
+                    pruneSpends(draft);
                 }
                 // Candidate-only ingestion cannot establish complete scan coverage.
                 if (!draft.observedThrough || draft.observedThrough.number <= observation.number)

@@ -81,6 +81,10 @@ The cache trusts the host storage's integrity; its digest detects accidental cor
 
 ### Choosing a history source
 
+To keep payment checks independent, give `PublicHistory` the pinned `TrustedProvider` and the same publisher’s `client.withReader(reader)`. Keep the wallet’s independent transaction reader and RPC on `Invisi`. Online compact scans with `inventoryOnly: true` can group path and nullifier reads at the trusted publisher. This reveals their association to that publisher. A state-only refresh before payment still uses the transaction reader.
+
+Use `await session.previewTransferFee(options)` or `await session.previewShieldFee(options)` with the corresponding preparation options. The result contains `gas`, a quote-only `intent`, `deadline` and optional `proofCapacity`. A preview can reuse verified paths in memory and recheck selected roots and nullifiers. It never writes a wallet operation, reserves inputs or advances coverage. Always prepare the actual payment separately with `prepareTransfer` or `prepareShield`.
+
 A session using a pinned `TrustedProvider` and the same `ProtocolRpcClient` automatically uses compact discovery on Protocol RPC v1.4.0. Independent readers retain receipt-based discovery. To select a source explicitly, including with a wrapped reader, pass a shared history to the session.
 
 ```ts
@@ -154,6 +158,10 @@ if (page.nextCursor) {
 ```
 
 `direction: "outgoing"` pages operation history. Optional token filtering applies to the selected page; a filtered page can be empty and still have a continuation cursor. Cursors bind account, record kind and revision; if the wallet changes, restart pagination instead of silently skipping or duplicating entries. `getHistory()` remains an explicit full-history compatibility view and can allocate the entire result; use `getHistoryPage()` for normal screens. `getScanStatus()` reads small metadata without loading inventory.
+
+After compact discovery, `getRecoveredSpends({ tokenAddress })` reads active and archived records to reconstruct outgoing wallet movements. `getHistory()` also includes `recoveredSpends`. Match the revision when combining paged reads. Prefer local outgoing entries for the same transaction hash and token, and exclude `ownedOutputs` from incoming payment totals. These records have no signing or submission authority and cannot identify private recipients. `amounts.payment` includes public withdrawals and excludes fees and wallet returns. Leave the principal unknown when `amounts` is absent.
+
+Older wallets may report `repairFrom` after discovery catches up. Call `await session.recoverSpendHistory({ signal })` for one bounded page, then pass the returned height as `fromBlock` on each subsequent call until the result is `undefined`. Repair checks the canonical discovery checkpoint and updates the private display index without changing account coverage or the operation journal.
 
 Raw store users can call `readRecords(scope, { kind, limit, cursor })` for Notes, Credits, operations, reservations or unresolved candidates. Rows use an encrypted per-wallet index secret and discovery sequence, rather than public commitments or block heights, for routing. Pages follow discovery order (newly discovered first); the full compatibility view sorts by chain height. Routing still reveals row counts, categories and storage order to the database host.
 

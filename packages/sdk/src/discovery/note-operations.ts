@@ -57,7 +57,10 @@ interface Operation {
         commitments: Hex[];
     };
 }
-export function extractNoteOutputs(logs: readonly DeliveryEventLog[], context: DiscoveryContext) {
+export function extractNoteOperations(
+    logs: readonly DeliveryEventLog[],
+    context: DiscoveryContext
+) {
     const operations = new Map<string, Operation>(),
         seen = new Set<string>(),
         claimed = new Set<string>();
@@ -244,7 +247,5 @@ export function extractNoteOutputs(logs: readonly DeliveryEventLog[], context: D
                 members.add(k);
             }
         }
-    return [...operations.values()]
-        .filter((op): op is Operation & { output: NonNullable<Operation["output"]> } => !!op.output)
-        .map((op) => ({ ...op.output, token: op.token }));
+    return [...operations.values()];
 }
