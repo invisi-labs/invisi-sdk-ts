@@ -155,7 +155,16 @@ const preparations = [
     "prepareUpdateCredit",
     "prepareRevokeCredit",
 ];
-functions(sdk.Invisi.prototype, [...preparations, "prepareRegistration"], "Invisi");
+functions(
+    sdk.Invisi.prototype,
+    [
+        ...preparations,
+        "prepareRegistration",
+        "previewDirectRegistration",
+        "exportDirectRegistration",
+    ],
+    "Invisi"
+);
 functions(
     session.WalletSession.prototype,
     [...preparations, "refresh", "balance", "resume", "sendTransaction"],

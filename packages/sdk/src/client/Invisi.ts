@@ -1,3 +1,9 @@
+import type {
+    DirectRegistrationPreviewOptions,
+    DirectRegistrationPreview,
+    DirectRegistrationExportOptions,
+} from "./direct-registration";
+import type { TransactionCall } from "@invisi-labs/protocol";
 import { MissingCapabilityError, Wallet } from "@invisi-labs/primitives";
 import type { RegistrationOperation, RegistrationPreparation } from "@invisi-labs/rpc";
 import { ProtocolRpcClient } from "@invisi-labs/rpc";
@@ -76,6 +82,30 @@ export class Invisi {
         });
         await validateTransactionInfrastructure(runtime);
         return runtime;
+    }
+
+    /** Estimate only. Pass a pinned trusted provider to avoid independent chain reads. */
+    async previewDirectRegistration(
+        options: DirectRegistrationPreviewOptions
+    ): Promise<DirectRegistrationPreview> {
+        return prepareWithErrors("previewDirectRegistration", async () => {
+            const selected = { ...options };
+            this.assertPublicIdentity(selected);
+            const { directRegistration } = await import("./direct-registration");
+            return directRegistration(this.#options, selected, false);
+        });
+    }
+
+    /** Regenerate the call from an independent chain before signing. Compare to the user-approved preview. */
+    async exportDirectRegistration(
+        options: DirectRegistrationExportOptions
+    ): Promise<TransactionCall> {
+        return prepareWithErrors("exportDirectRegistration", async () => {
+            const selected = { ...options };
+            this.assertPublicIdentity(selected);
+            const { directRegistration } = await import("./direct-registration");
+            return (await directRegistration(this.#options, selected, true)).call;
+        });
     }
 
     /** Discover the selected chain's registry and prepare an independent signing request. */

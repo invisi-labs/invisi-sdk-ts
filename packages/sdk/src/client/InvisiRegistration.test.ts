@@ -4,7 +4,8 @@ import { invisiAddressRegistryAbi } from "@invisi-labs/protocol/contracts";
 import { ProtocolRpcClient } from "@invisi-labs/rpc";
 import { Wallet as EthereumWallet, Interface, keccak256, type Provider } from "ethers";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
-import { Invisi } from "../index";
+import { Invisi, Protocol, type ProtocolDeployment } from "../index";
+import { TrustedProvider } from "@invisi-labs/rpc/trusted-provider";
 
 const word = (n: number) => `0x${n.toString(16).padStart(64, "0")}` as const;
 const registryAddress = "0x2222222222222222222222222222222222222222";
@@ -159,4 +160,111 @@ it("rejects a full wallet before preparing registry authorization", async () => 
             wallet,
         })
     ).rejects.toThrow(/Wallet|public wallet/i);
+});
+
+async function directSetup() {
+    const { provider, wallet, deployment } = await setup();
+    const protocol = new Protocol({
+        deployment: {
+            ...deployment,
+            protocol: { ...(deployment.protocol as object), runtimeCodeHash: keccak256("0x6000") },
+        } as unknown as ProtocolDeployment,
+    });
+    const rpc = new ProtocolRpcClient({
+        url: "https://example.org/v1",
+        deployment: protocol.deployment,
+        fetch: vi.fn(),
+    });
+    const trustedProvider = new TrustedProvider(rpc, protocol.context);
+    const head = vi.spyOn(trustedProvider, "getTrustedLatestBlock").mockResolvedValue({
+        number: 10n,
+        hash: word(10),
+        parentHash: word(9),
+        timestamp: 1000n,
+    });
+    const nonce = vi.spyOn(trustedProvider, "callContract").mockResolvedValue(word(0));
+    const direct = provider.call.getMockImplementation()!;
+    const core = new Interface([
+        "function VERSION() view returns (uint256)",
+        "function addressRegistry() view returns (address)",
+    ]);
+    provider.call.mockImplementation(async (call) => {
+        if (call.to.toLowerCase() === registryAddress) return direct(call);
+        const name = core.parseTransaction({ data: call.data })!.name;
+        return core.encodeFunctionResult(name, [name === "VERSION" ? 1n : registryAddress]);
+    });
+    const invisi = new Invisi({ provider: provider as unknown as Provider, protocolRpc: rpc });
+    return {
+        invisi,
+        provider,
+        trustedProvider,
+        head,
+        nonce,
+        options: { chainId: 97n, wallet, protocol },
+    };
+}
+
+it("pins the trusted preview to one head and nonce, then independently checks a single block before export", async () => {
+    const { invisi, provider, trustedProvider, head, nonce, options } = await directSetup();
+    const preview = await invisi.previewDirectRegistration({ ...options, trustedProvider });
+    expect(preview.deadline).toBe(1300n);
+    expect(head).toHaveBeenCalledTimes(1);
+    expect(nonce).toHaveBeenCalledTimes(1);
+    expect(nonce).toHaveBeenCalledWith(expect.objectContaining({ to: registryAddress }), 10n);
+    expect(provider.getNetwork).not.toHaveBeenCalled();
+    expect(provider.getCode).not.toHaveBeenCalled();
+    expect(provider.call).not.toHaveBeenCalled();
+    const exported = await invisi.exportDirectRegistration({
+        ...options,
+        deadline: preview.deadline,
+    });
+    expect(exported).toEqual(preview.call);
+    expect(head).toHaveBeenCalledTimes(1);
+    expect(provider.getNetwork).toHaveBeenCalledTimes(1);
+    expect(provider.getCode).toHaveBeenCalledTimes(2);
+    expect(provider.call).toHaveBeenCalledTimes(3);
+    expect(provider.getBlock.mock.calls).toEqual([["latest"], [10n]]);
+    expect((await invisi.previewDirectRegistration(options)).call).toEqual(exported);
+    expect(provider.getCode).toHaveBeenCalledTimes(4);
+});
+
+it("rejects a changed registration nonce, expired quotes and a trusted submit override", async () => {
+    const { invisi, provider, trustedProvider, nonce, options } = await directSetup();
+    const request = { ...options, deadline: 1300n };
+    await expect(
+        invisi.exportDirectRegistration({ ...request, trustedProvider } as never)
+    ).rejects.toThrow(/unknown/i);
+    nonce.mockResolvedValueOnce(word(1));
+    await expect(invisi.previewDirectRegistration({ ...options, trustedProvider })).rejects.toThrow(
+        /already registered/
+    );
+    const original = provider.call.getMockImplementation()!;
+    provider.call.mockImplementation(async (call) =>
+        call.to.toLowerCase() === registryAddress ? word(1) : original(call)
+    );
+    await expect(invisi.exportDirectRegistration(request)).rejects.toThrow(/already registered/);
+    provider.call.mockImplementation(original);
+    await expect(invisi.exportDirectRegistration({ ...options, deadline: 999n })).rejects.toThrow(
+        /expired/i
+    );
+    await expect(invisi.exportDirectRegistration({ ...options } as never)).rejects.toThrow(
+        /deadline/
+    );
+});
+
+it("fails closed on a reorg, changed registry code, or trusted publisher mismatch", async () => {
+    const { invisi, provider, options } = await directSetup();
+    const foreign = await directSetup();
+    await expect(
+        invisi.previewDirectRegistration({ ...options, trustedProvider: foreign.trustedProvider })
+    ).rejects.toThrow(/publisher/);
+    const next = await provider.getBlock();
+    provider.getBlock.mockResolvedValueOnce(next).mockResolvedValueOnce({ ...next, hash: word(9) });
+    await expect(invisi.exportDirectRegistration({ ...options, deadline: 1300n })).rejects.toThrow(
+        /canonical/
+    );
+    provider.getCode.mockResolvedValueOnce("0x6000").mockResolvedValueOnce("0x6001");
+    await expect(invisi.exportDirectRegistration({ ...options, deadline: 1300n })).rejects.toThrow(
+        /registry runtime/
+    );
 });

@@ -268,20 +268,29 @@ export class RegistrationOperation {
         );
     }
 
+    static #checkedHash(transactionHash: string, tracked?: Hex): Hex {
+        check(/^0x[a-fA-F0-9]{64}$/.test(transactionHash), "invalid registry transaction hash");
+        const hash = transactionHash.toLowerCase() as Hex;
+        check(BigInt(hash) !== 0n, "invalid registry transaction hash");
+        check(!tracked || tracked === hash, "registry transaction hash changed");
+        return hash;
+    }
+
     /** Associate a signed/broadcast transaction; ethers owns sending and receipt waiting. */
     trackTransaction(transactionHash: string): RegistrationOperation {
-        check(/^0x[a-fA-F0-9]{64}$/.test(transactionHash), "invalid registry transaction hash");
+        const hash = RegistrationOperation.#checkedHash(transactionHash, this.#hash);
         check(
             this.#signature !== undefined && ["ready", "uncertain"].includes(this.status),
             "registry operation is not ready"
         );
+        if (this.#hash) return this;
         return new RegistrationOperation(
             this.#registry,
             this.#runtime,
             this.#plan,
             "uncertain",
             this.#signature,
-            transactionHash as Hex
+            hash
         );
     }
 
@@ -307,10 +316,7 @@ export class RegistrationOperation {
                 snapshot.registryAddress.toLowerCase() === context.registryAddress.toLowerCase(),
             "registration snapshot deployment mismatch"
         );
-        check(
-            /^0x[a-fA-F0-9]{64}$/.test(snapshot.transactionHash),
-            "invalid registry transaction hash"
-        );
+        const hash = RegistrationOperation.#checkedHash(snapshot.transactionHash);
         const decoded = new Interface(invisiAddressRegistryAbi).parseTransaction({
             data: snapshot.calldata,
         });
@@ -337,7 +343,7 @@ export class RegistrationOperation {
             },
             "uncertain",
             signature,
-            snapshot.transactionHash
+            hash
         );
         check(
             operation.call().data.toLowerCase() === snapshot.calldata.toLowerCase(),
@@ -350,6 +356,10 @@ export class RegistrationOperation {
         options: { transactionHash?: Hex; signal?: AbortSignal } = {}
     ): Promise<RegistrationOperation> {
         options.signal?.throwIfAborted();
+        const hash =
+            options.transactionHash === undefined
+                ? this.#hash
+                : RegistrationOperation.#checkedHash(options.transactionHash, this.#hash);
         const { reader } = this.#runtime;
         const p = this.#plan;
         await this.#registry.validateDeployment(reader);
@@ -366,7 +376,6 @@ export class RegistrationOperation {
                 this.#hash
             );
         }
-        const hash = options.transactionHash ?? this.#hash;
         const receipt = hash ? await reader.getReceipt(hash) : null;
         if (receipt) {
             check(

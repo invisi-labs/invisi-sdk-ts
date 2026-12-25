@@ -1,6 +1,7 @@
 import { NullifierCapability } from "@invisi-labs/primitives";
 import type { Hex } from "@invisi-labs/protocol/contracts";
 import { extractDiscoveryFacts, readProtocolLogs } from "@invisi-labs/sdk/session-support";
+import type { SavedOperation } from "@invisi-labs/sdk/session-support";
 import type { PublicHistory } from "../public-history/history";
 import {
     walletRequiresResync,
@@ -46,6 +47,10 @@ export interface SpendHistory {
     repairFrom?: bigint;
 }
 
+function fundedByWallet(op: Spend, state: WalletState) {
+    return op.terms?.deposit?.payer === state.scope.ownerAddress.toLowerCase();
+}
+
 function sameSpend(a: Spend, b: Spend) {
     return (
         a.transactionHash === b.transactionHash &&
@@ -58,6 +63,7 @@ function sameSpend(a: Spend, b: Spend) {
         (!a.terms ||
             (a.terms.fee === b.terms?.fee &&
                 a.terms.feeRecipient === b.terms.feeRecipient &&
+                a.terms.publicTransfer === b.terms.publicTransfer &&
                 a.terms.deposit?.payer === b.terms.deposit?.payer &&
                 a.terms.deposit?.amount === b.terms.deposit?.amount &&
                 a.terms.withdrawal?.recipient === b.terms.withdrawal?.recipient &&
@@ -93,8 +99,8 @@ export async function indexSpends(
     let count = Object.keys(index.entries).length;
     for (const fact of facts) {
         signal?.throwIfAborted();
-        const owned = fact.inputs.some((id) => index.knownSpent[id]);
-        if (!owned && (!trusted || !reverseGap || count >= 4096)) continue;
+        const owned = fundedByWallet(fact, state) || fact.inputs.some((id) => index.knownSpent[id]);
+        if (!owned && (!fact.inputs.length || !trusted || !reverseGap || count >= 4096)) continue;
         const old = index.entries[fact.operationId];
         if (old && !sameSpend(old, fact)) throw Error("conflicting compact spend history");
         if (old?.terms) continue;
@@ -133,7 +139,11 @@ export function pruneSpends(state: WalletState) {
         through = state.discoveryThrough?.number;
     if (!index || through === undefined) return;
     for (const [id, op] of Object.entries(index.entries))
-        if (op.blockNumber <= through && !op.inputs.some((nf) => index.knownSpent[nf]))
+        if (
+            op.blockNumber <= through &&
+            !fundedByWallet(op, state) &&
+            !op.inputs.some((nf) => index.knownSpent[nf])
+        )
             delete index.entries[id];
 }
 
@@ -220,6 +230,19 @@ export function projectSpends(
 ): SpendHistory {
     const token = tokenAddress?.toLowerCase();
     const rows = new Map<string, RecoveredSpend>();
+    const pending = new Set<string>();
+    const submitted = new Set<string>();
+    for (const entry of Object.values(state.operations)) {
+        const saved = entry.payload as SavedOperation | undefined;
+        if (entry.transactionHash || !saved?.broadcasterAttempted || !saved.broadcasterRequest)
+            continue;
+        for (const output of saved.plan.outputs)
+            pending.add(
+                saved.plan.context.tokenAddress.toLowerCase() +
+                    ":" +
+                    output.commitment.toLowerCase()
+            );
+    }
     const used = new Set<Hex>();
     const end = state.discoveryThrough?.number;
     let repairFrom: bigint | undefined;
@@ -240,8 +263,19 @@ export function projectSpends(
             used.add(nf);
             matched.push(input);
         }
-        if (!matched.length) continue;
+        // Public deposits are authenticated by payer, never by the outer gas sender.
+        if (
+            !matched.length &&
+            (op.inputs.length ||
+                !fundedByWallet(op, state) ||
+                !state.compactHistory ||
+                !state.observedThrough ||
+                walletRequiresResync(state))
+        )
+            continue;
         const key = op.transactionHash + ":" + op.tokenAddress;
+        if (pending.size && op.outputs.some((id) => pending.has(op.tokenAddress + ":" + id)))
+            submitted.add(key);
         let row = rows.get(key);
         if (!row) {
             row = {
@@ -266,7 +300,9 @@ export function projectSpends(
             throw Error("inconsistent recovered block");
         for (const note of matched) row.debited += note.note.amount;
         let returned = 0n;
-        for (const id of op.outputs) {
+        // A shield to self credits the wallet. Only transfers can return change.
+        const mayHaveChange = op.inputs.length > 0 || op.terms?.publicTransfer;
+        for (const id of mayHaveChange ? op.outputs : []) {
             const note = state.notes[id];
             if (uncertain.has(id)) delete row.amounts;
             if (!note) continue;
@@ -314,6 +350,9 @@ export function projectSpends(
             (!token || BigInt(token) === input.note.tokenAddress)
         )
             repair(input.blockNumber);
+    }
+    for (const [key, row] of rows) {
+        if (submitted.has(key) || (!row.debited && !row.amounts)) rows.delete(key);
     }
     const recoveredSpends = [...rows.values()].sort((a, b) =>
         a.block.number === b.block.number

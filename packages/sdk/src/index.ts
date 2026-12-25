@@ -192,3 +192,9 @@ export type {
     ChainFinality,
     TransactionConfirmation,
 } from "@invisi-labs/protocol";
+
+export type {
+    DirectRegistrationPreviewOptions,
+    DirectRegistrationExportOptions,
+    DirectRegistrationPreview,
+} from "./client/direct-registration";

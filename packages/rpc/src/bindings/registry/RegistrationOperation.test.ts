@@ -177,6 +177,12 @@ it("associates an application-owned registry hash without providing a transactio
     expect(() => ready.trackTransaction("invalid")).toThrow(/hash/);
     const tracked = ready.trackTransaction(`0x${"ab".repeat(32)}`);
     expect(tracked.status).toBe("uncertain");
+    expect(() => ready.trackTransaction(`0x${"00".repeat(32)}`)).toThrow(/hash/);
+    expect(tracked.trackTransaction(`0x${"AB".repeat(32)}`)).toBe(tracked);
+    expect(() => tracked.trackTransaction(`0x${"cd".repeat(32)}`)).toThrow(/hash changed/);
+    await expect(tracked.reconcile({ transactionHash: `0x${"cd".repeat(32)}` })).rejects.toThrow(
+        /hash changed/
+    );
     expect(tracked).not.toHaveProperty("submit");
     expect(tracked).not.toHaveProperty("wait");
     expect(h.reader.getReceipt).not.toHaveBeenCalled();

@@ -19,6 +19,22 @@ A capability SDK for ordinary private Notes and deferred Credit grants. Workspac
 
 Contract bindings follow the current `invisi-core` compiler artifacts: `InvisiCore` / `IInvisiCore` and `InvisiCoreFactory` / `IInvisiCoreFactory`. Update direct binding imports and generated tuple type names accordingly. Generic Protocol objects, package names, `protocolAddress` / `protocol_address`, deployment catalog records, EIP-712 domains and wire encodings retain their existing meanings.
 
+## Direct initial address registration
+
+For an owner sending their own initial registration, use
+`invisi.previewDirectRegistration({ wallet, chainId, protocol, trustedProvider })`.
+Pin the deployment on the Protocol RPC client and use that same publisher for the
+trusted provider. Estimate gas with the returned `call`. Before signing, call
+`invisi.exportDirectRegistration({ wallet, chainId, protocol, deadline: preview.deadline })`
+with an independent ethers provider. This verifies the deployment, reads the
+nonce again and checks the canonical block. Both paths reject a nonzero registry
+nonce. Keep using `prepareRegistration` for signed requests and key updates.
+
+Compare the chain, owner, target, calldata and value against the approved preview.
+Only the application submits transactions. Serialize submissions per chain and
+owner, persist the attempt before sending, and reconcile an uncertain result
+before allowing another attempt.
+
 ## Ordinary Notes
 
 ```ts

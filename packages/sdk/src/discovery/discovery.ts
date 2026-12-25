@@ -349,7 +349,7 @@ export function extractDiscoveryFacts(
         }
     }
     const spends = operations
-        .filter((op) => op.nullifiers.length)
+        .filter((op) => op.nullifiers.length || op.deposit > 0n)
         .map((op) => ({
             ...metadata(op.log),
             operationId: op.id,
@@ -357,6 +357,7 @@ export function extractDiscoveryFacts(
             inputs: op.nullifiers,
             outputs: op.output?.commitments ?? [],
             terms: {
+                ...(op.kind === 1 && !op.nullifiers.length ? { publicTransfer: true } : {}),
                 fee: op.feeAmount,
                 feeRecipient: op.feeRecipient.toLowerCase() as Hex,
                 ...(op.deposit

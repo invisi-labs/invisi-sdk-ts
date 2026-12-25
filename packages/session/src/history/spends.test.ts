@@ -447,3 +447,84 @@ it("keeps a private withdrawal with no outputs and groups only matching inputs o
         },
     });
 });
+
+it.each([0, 1] as const)(
+    "recovers public funding kind %i across rescans, distinguishes shields from change and deduplicates pending relay submissions",
+    async (kind) => {
+        const h = await scenario();
+        const deposit = kind === 0 ? 58n : 100n;
+        const logs = noteLogs(
+            h.context,
+            {
+                token: h.token,
+                kind,
+                start: 1,
+                payer: h.scope.ownerAddress,
+                deposit,
+                commitments: [h.change.commitment],
+                deliveries: [h.change.preparedOutput.delivery],
+                params: { feeAmount: 1n, feeRecipient },
+            },
+            { blockNumber: 13n, blockHash: block.hash, transactionHash: tx }
+        );
+        await h.scan([...h.funding, ...logs], 0n, 13n);
+        await h.scan(logs, 13n, 13n);
+        const session = await h.session();
+        const view = await session.getRecoveredSpends();
+        expect(view.recoveredSpends).toHaveLength(1);
+        expect(view.recoveredSpends[0]).toMatchObject({
+            transactionHash: tx,
+            tokenAddress: h.token,
+            debited: 0n,
+            returned: kind === 0 ? 0n : 57n,
+            ownedOutputs: kind === 0 ? [] : [h.change.commitment],
+            amounts: { payment: kind === 0 ? 57n : 42n, fee: 1n, funding: deposit, inputs: [] },
+        });
+        expect((await session.balance(h.token)).availableKnown).toEqual(57n);
+        const state = await h.store.readSnapshot(h.scope);
+        const output = { commitment: h.change.commitment };
+        state.operations.pending = {
+            id: "pending",
+            status: "ready",
+            inputs: [],
+            payload: {
+                broadcasterAttempted: true,
+                broadcasterRequest: {},
+                plan: { context: h.context, outputs: [output] },
+            },
+        };
+        expect(projectSpends(state, new Map()).recoveredSpends).toEqual([]);
+        output.commitment = canonicalBlock(8n).hash;
+        expect(projectSpends(state, new Map()).recoveredSpends).toHaveLength(1);
+        state.invalidated = "reorg";
+        expect(projectSpends(state, new Map()).recoveredSpends).toEqual([]);
+    }
+);
+
+it("requires independent receipt evidence for a public deposit and ignores another payer", async () => {
+    const h = await scenario(false);
+    const state = await h.store.readSnapshot(h.scope);
+    const facts = (payer: Hex) =>
+        extractDiscoveryFacts(
+            noteLogs(
+                h.context,
+                {
+                    token: h.token,
+                    kind: 1,
+                    payer,
+                    deposit: 100n,
+                    commitments: [h.change.commitment],
+                    deliveries: [h.change.preparedOutput.delivery],
+                },
+                { blockNumber: 13n, blockHash: block.hash, transactionHash: tx }
+            ),
+            h.context,
+            13n
+        ).spends;
+    await expect(indexSpends(state, h.history, facts(feeRecipient), {}, true)).resolves.toBe(false);
+    expect(h.receipt).not.toHaveBeenCalled();
+    await expect(
+        indexSpends(state, h.history, facts(h.scope.ownerAddress), {}, false)
+    ).rejects.toThrow(/disagrees/);
+    expect(state.spendIndex).toBeUndefined();
+});
