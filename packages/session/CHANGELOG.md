@@ -1,5 +1,9 @@
 # @invisi-labs/session
 
+## 1.3.15
+
+- Add read-only transfer and shield fee previews, batch trusted compact inventory reads, and recover private outgoing spend history with bounded repair and canonical rollback handling. Preserve independent payment checks, reservations and operation journals.
+
 ## 1.3.14
 
 - Add compact public-history scans, fork reconciliation and incremental wallet inventory verification. Reuse validated coverage, coalesce missing history ranges and restore affected operation reservations before recovering balances, while retaining live submission fences and receipt-mode compatibility.

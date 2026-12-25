@@ -1,5 +1,9 @@
 # @invisi-labs/sdk
 
+## 1.3.15
+
+- Extract authenticated discovery facts for both deliveries and spends, including withdrawals without private outputs, while retaining operation and insertion validation. Align exact sibling dependencies with the 1.3.15 release group.
+
 ## 1.3.14
 
 - Reuse fixed-anchor chain checks across bounded Ethers nullifier reads while preserving submission-reader lifetime and canonical fences. Align exact sibling dependencies with the 1.3.14 release group.

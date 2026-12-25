@@ -1,5 +1,9 @@
 # @invisi-labs/protocol
 
+## 1.3.15
+
+- Align exact primitives dependencies with the fixed SDK 1.3.15 release group. Contract interfaces and protocol identities are unchanged.
+
 ## 1.3.14
 
 - Align exact primitives dependencies with the fixed SDK 1.3.14 release group. Contract interfaces and protocol identities are unchanged.

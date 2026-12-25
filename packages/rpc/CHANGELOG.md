@@ -1,5 +1,9 @@
 # @invisi-labs/rpc
 
+## 1.3.15
+
+- Batch selected compact membership and trusted state reads with strict response-ID, deployment and anchor validation. Add pinned transaction gas details while retaining separate independent-reader checks and explicit trusted-publisher privacy boundaries.
+
 ## 1.3.14
 
 - Add compact event pages and interval scanning with bounded cursor recovery, strict event/coverage validation and explicit anchor-conflict errors. Preserve deployment pins and the distinction between trusted index observations and independent chain validation.
