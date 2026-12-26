@@ -1,5 +1,9 @@
 # @invisi-labs/rpc
 
+## 1.3.16
+
+- Reject conflicting transaction hashes when tracking a registration. Preserve the original hash across retries.
+
 ## 1.3.15
 
 - Batch selected compact membership and trusted state reads with strict response-ID, deployment and anchor validation. Add pinned transaction gas details while retaining separate independent-reader checks and explicit trusted-publisher privacy boundaries.

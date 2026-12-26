@@ -1,5 +1,9 @@
 # @invisi-labs/vue
 
+## 1.3.16
+
+- Align exact sibling dependencies with the fixed SDK 1.3.16 release group. Existing integration interfaces are unchanged.
+
 ## 1.3.15
 
 - Align exact sibling dependencies with the fixed SDK 1.3.15 release group. Existing integration interfaces are unchanged.

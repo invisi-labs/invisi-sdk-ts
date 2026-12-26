@@ -1,5 +1,9 @@
 # @invisi-labs/sdk
 
+## 1.3.16
+
+- Preview initial address registrations with pinned reads and rebuild unsigned calldata against an independent chain before signing. Include publicly funded operations in spend discovery.
+
 ## 1.3.15
 
 - Extract authenticated discovery facts for both deliveries and spends, including withdrawals without private outputs, while retaining operation and insertion validation. Align exact sibling dependencies with the 1.3.15 release group.

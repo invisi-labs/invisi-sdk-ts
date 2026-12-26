@@ -1,5 +1,9 @@
 # @invisi-labs/session
 
+## 1.3.16
+
+- Recover public and mixed funding payments, deduplicate sponsored transactions against local history and distinguish returned change from new income.
+
 ## 1.3.15
 
 - Add read-only transfer and shield fee previews, batch trusted compact inventory reads, and recover private outgoing spend history with bounded repair and canonical rollback handling. Preserve independent payment checks, reservations and operation journals.
